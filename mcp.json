@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "pfsense": {
+      "command": "uv",
+      "args": ["run", "pfsense-mcp"],
+      "env": {
+        "PFSENSE_URL": "https://127.0.0.1:8443",
+        "PFSENSE_API_KEY": "REPLACE_WITH_CLIENT_ID_HEX CLIENT_SECRET",
+        "PFSENSE_VERIFY_SSL": "false",
+        "PFSENSE_READ_ONLY": "false",
+        "PFSENSE_AUDIT_LOG": "~/.pfsense-mcp/audit.log"
+      }
+    }
+  }
+}
