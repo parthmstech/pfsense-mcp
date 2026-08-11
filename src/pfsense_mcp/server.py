@@ -70,7 +70,7 @@ def build_server(config: Config, client: PfSenseClient | None = None) -> MCPServ
 
     mcp = MCPServer(
         "pfsense-mcp",
-        version="0.1.0",
+        version="0.2.0",
         instructions=(
             "Manage a pfSense router through its REST API. "
             "Destructive operations (delete, reboot, restart) require confirm=True. "

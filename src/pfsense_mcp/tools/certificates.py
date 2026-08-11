@@ -15,7 +15,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_cas() -> list:
         """List all certificate authorities (CAs)."""
-        return ctx.client.get_all("/system/ca/")
+        return ctx.client.get_all("/system/certificate_authorities")
 
     @mcp.tool()
     @mutating(ctx, "create_ca")
@@ -32,7 +32,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 Pass them as a single ``fields`` object argument.
         """
         payload = fields or {}
-        return ctx.client.post("/system/ca/", json={"descr": name, **payload})
+        return ctx.client.post("/system/certificate_authority", json={"descr": name, **payload})
 
     @mcp.tool()
     @mutating(ctx, "delete_ca")
@@ -45,7 +45,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"delete CA {ca_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/system/ca/", params={"refid": ca_id})
+        result = ctx.client.delete("/system/certificate_authority", params={"id": ca_id})
         
         return result
 
@@ -54,7 +54,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_certificates() -> list:
         """List all certificates."""
-        return ctx.client.get_all("/system/certificate/")
+        return ctx.client.get_all("/system/certificates")
 
     @mcp.tool()
     @mutating(ctx, "create_certificate")
@@ -72,7 +72,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 argument.
         """
         payload = fields or {}
-        return ctx.client.post("/system/certificate/", json={"descr": name, **payload})
+        return ctx.client.post("/system/certificate", json={"descr": name, **payload})
 
     @mcp.tool()
     @mutating(ctx, "update_certificate")
@@ -86,7 +86,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 Pass them as a single ``fields`` object argument.
         """
         payload = fields or {}
-        return ctx.client.put("/system/certificate/", json={"refid": cert_id, **payload})
+        return ctx.client.patch("/system/certificate", json={"id": cert_id, **payload})
 
     @mcp.tool()
     @mutating(ctx, "delete_certificate")
@@ -99,7 +99,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"delete certificate {cert_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/system/certificate/", params={"refid": cert_id})
+        result = ctx.client.delete("/system/certificate", params={"id": cert_id})
         
         return result
 
@@ -108,7 +108,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_crls() -> list:
         """List all certificate revocation lists (CRLs)."""
-        return ctx.client.get_all("/system/crl/")
+        return ctx.client.get_all("/system/crls")
 
     @mcp.tool()
     @mutating(ctx, "create_crl")
@@ -123,7 +123,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 object argument.
         """
         payload = fields or {}
-        return ctx.client.post("/system/crl/", json={"descr": name, **payload})
+        return ctx.client.post("/system/crl", json={"descr": name, **payload})
 
     @mcp.tool()
     @mutating(ctx, "delete_crl")
@@ -136,6 +136,6 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"delete CRL {crl_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/system/crl/", params={"refid": crl_id})
+        result = ctx.client.delete("/system/crl", params={"id": crl_id})
         
         return result

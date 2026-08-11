@@ -7,7 +7,7 @@ name: Live integration test
 #
 # Required repository secrets:
 #   PFSENSE_URL      e.g. https://127.0.0.1:8443 (through a tunnel)
-#   PFSENSE_API_KEY  '<client_id_hex> <client_secret>'
+#   PFSENSE_API_KEY  opaque v2 API key (single string, no spaces)
 
 on:
   workflow_dispatch:

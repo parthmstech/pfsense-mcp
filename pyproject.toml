@@ -1,6 +1,6 @@
 [project]
 name = "pfsense-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server for managing pfSense routers via the pfSense REST API"
 readme = "README.md"
 requires-python = ">=3.11"

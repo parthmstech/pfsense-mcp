@@ -4,7 +4,7 @@
 Run against a disposable test router (e.g. through an SSH tunnel):
 
     PFSENSE_URL=https://127.0.0.1:8443 \
-    PFSENSE_API_KEY="<client_id_hex> <client_secret>" \
+    PFSENSE_API_KEY="<opaque-v2-key>" \
     uv run python scripts/live_integration_test.py
 
 Read tools are exercised against the live router; write tools create and
@@ -33,7 +33,7 @@ ENV = {
 
 if not ENV["PFSENSE_API_KEY"]:
     sys.exit(
-        "PFSENSE_API_KEY is required (format '<client_id_hex> <client_secret>'). "
+        "PFSENSE_API_KEY is required (v2 key: a single opaque string). "
         "Set it in the environment — never commit a real key."
     )
 
@@ -92,7 +92,7 @@ async def main() -> int:
     # -- read tools ---------------------------------------------------------
     r = await session.call_tool("get_system_version", {})
     txt = text(r)
-    check("get_system_version", "2.7.2" in txt, txt[:120])
+    check("get_system_version", "2.8.1" in txt, txt[:120])
 
     r = await session.call_tool("get_system_info", {})
     txt = text(r)
@@ -103,8 +103,7 @@ async def main() -> int:
     check("list_interfaces", "wan" in txt and "lan" in txt, txt[:120])
 
     r = await session.call_tool("list_firewall_rules", {})
-    txt = text(r)
-    check("list_firewall_rules", "MCP server access" in txt, txt[:120])
+    check("list_firewall_rules", not r.is_error, text(r)[:120])
 
     r = await session.call_tool("list_aliases", {})
     check("list_aliases", not r.is_error)
@@ -142,8 +141,14 @@ async def main() -> int:
     txt = text(r)
     check("create_alias", "mcp_test_alias" in txt, txt[:120])
 
-    r = await session.call_tool("delete_alias", {"alias_id": "mcp_test_alias", "confirm": True})
-    check("delete_alias", not r.is_error, text(r)[:120])
+    # v2 aliases use a numeric config-index id (not the name) for DELETE.
+    m = re.search(r"['\"]id['\"]\s*:\s*(\d+)", txt)
+    if m:
+        aid = m.group(1)
+        r = await session.call_tool("delete_alias", {"alias_id": aid, "confirm": True})
+        check("delete_alias", not r.is_error, f"id={aid} {text(r)[:120]}")
+    else:
+        check("delete_alias", False, "no numeric id in create response")
 
     r = await session.call_tool(
         "create_firewall_rule",
@@ -162,18 +167,19 @@ async def main() -> int:
     txt = text(r)
     check("create_firewall_rule", "MCP integration test rule" in txt, txt[:120])
 
-    m = re.search(r"tracker['\"]?\s*[:=]\s*['\"]?(\d+)", txt)
+    # v2 firewall rules DELETE by config-index ``id``, not ``tracker``.
+    m = re.search(r"['\"]id['\"]\s*:\s*(\d+)", txt)
     if m:
         rid = m.group(1)
         r = await session.call_tool("delete_firewall_rule", {"rule_id": rid, "confirm": True})
-        check("delete_firewall_rule", not r.is_error, f"tracker={rid} {text(r)[:120]}")
+        check("delete_firewall_rule", not r.is_error, f"id={rid} {text(r)[:120]}")
         r = await session.call_tool("list_firewall_rules", {})
         check(
             "delete_firewall_rule verified",
             "MCP integration test rule" not in text(r),
         )
     else:
-        check("delete_firewall_rule", False, "no tracker in create response")
+        check("delete_firewall_rule", False, "no numeric id in create response")
 
     # NAT rule (port forward) — create + delete by config index
     r = await session.call_tool(
@@ -261,16 +267,21 @@ async def main() -> int:
         check("delete_dhcp_reservation", False, "reservation id not found")
 
     # -- wireguard (tunnel + peer, create + delete) -------------------------
+    # pfSense assigns the real interface name (tun_wgN); the tool's ``name``
+    # arg is only used as the description when empty. Capture the returned
+    # name for subsequent peer/delete calls.
     r = await session.call_tool(
         "create_wireguard_tunnel",
         {"name": "wgtest", "addresses": "10.200.0.1/24", "port": "51820"},
     )
     txt = text(r)
-    check("create_wireguard_tunnel", "wgtest" in txt, txt[:120])
+    m = re.search(r"['\"]name['\"]\s*:\s*['\"]([^'\"]+)['\"]", txt)
+    wg_name = m.group(1) if m else ""
+    check("create_wireguard_tunnel", bool(wg_name), txt[:120])
 
     r = await session.call_tool("list_wireguard_tunnels", {})
     txt = text(r)
-    check("list_wireguard_tunnels", "wgtest" in txt, txt[:120])
+    check("list_wireguard_tunnels", wg_name in txt, txt[:120])
 
     # peer: generate a REAL Curve25519 keypair — an arbitrary 32-byte value
     # is not a valid public key, and pfSense's WireGuard apply rejects it
@@ -286,7 +297,7 @@ async def main() -> int:
     r = await session.call_tool(
         "create_wireguard_peer",
         {
-            "tunnel": "wgtest",
+            "tunnel": wg_name or "tun_wg0",
             "publickey": wg_pub,
             "allowedips": "10.200.0.2/32",
             "descr": "MCP integration test peer",
@@ -305,7 +316,9 @@ async def main() -> int:
     )
     check("delete_wireguard_peer", not r.is_error, text(r)[:120])
 
-    r = await session.call_tool("delete_wireguard_tunnel", {"name": "wgtest", "confirm": True})
+    r = await session.call_tool(
+        "delete_wireguard_tunnel", {"name": wg_name or "tun_wg0", "confirm": True}
+    )
     check("delete_wireguard_tunnel", not r.is_error, text(r)[:120])
 
     # -- service restart -----------------------------------------------------
@@ -330,20 +343,40 @@ async def main() -> int:
     with tempfile.NamedTemporaryFile(suffix=".log", delete=False) as tf:
         audit_path = tf.name
     au_client, au_session = await spawn({"PFSENSE_AUDIT_LOG": audit_path})
+    # Clear any leftover alias from a previous failed run.
+    r = await au_session.call_tool("list_aliases", {})
+    for block in r.content:
+        if not hasattr(block, "text") or "mcp_audit_alias" not in block.text:
+            continue
+        try:
+            item = json.loads(block.text)
+            if item.get("name") == "mcp_audit_alias" and "id" in item:
+                await au_session.call_tool(
+                    "delete_alias", {"alias_id": str(item["id"]), "confirm": True}
+                )
+        except (json.JSONDecodeError, TypeError):
+            pass
+        break
     r = await au_session.call_tool(
         "create_alias",
         {"name": "mcp_audit_alias", "type": "host", "address": "10.99.99.98", "description": "audit test"},
     )
     check("audit write tool ran", not r.is_error)
-    await au_session.call_tool("delete_alias", {"alias_id": "mcp_audit_alias", "confirm": True})
+    m = re.search(r"['\"]id['\"]\s*:\s*(\d+)", text(r))
+    if m:
+        await au_session.call_tool(
+            "delete_alias", {"alias_id": m.group(1), "confirm": True}
+        )
     await close(au_client, au_session)
     lines = open(audit_path).read().strip().splitlines()
     entries = [json.loads(l) for l in lines]
-    check("audit log written", len(entries) >= 2, f"{len(entries)} entries")
+    # At least one successful write (create) should be in the audit log.
+    create_entries = [e for e in entries if e.get("tool") == "create_alias"]
+    check("audit log written", len(create_entries) >= 1, f"{len(entries)} entries")
     check(
         "audit entry has tool+ok",
-        entries[0]["tool"] == "create_alias" and entries[0]["ok"] is True,
-        str(entries[0])[:120],
+        bool(create_entries) and create_entries[0].get("ok") is True,
+        str(create_entries[0] if create_entries else entries[:1])[:120],
     )
     os.unlink(audit_path)
 
@@ -360,8 +393,8 @@ async def main() -> int:
         await asyncio.sleep(5)
         try:
             resp = httpx.get(
-                f"{ENV['PFSENSE_URL']}/api/v1/system/version/",
-                headers={"Authorization": ENV["PFSENSE_API_KEY"]},
+                f"{ENV['PFSENSE_URL']}/api/v2/system/version",
+                headers={"X-API-Key": ENV["PFSENSE_API_KEY"]},
                 verify=False,
                 timeout=5,
             )

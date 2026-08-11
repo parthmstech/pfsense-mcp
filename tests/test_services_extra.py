@@ -1,4 +1,4 @@
-"""Service tool tests: start/stop, watchdog, sshd, ddns, syslogd, dpinger."""
+"""Service tool tests: list/status, start/stop, watchdog, sshd, syslogd, dpinger."""
 
 import json
 
@@ -25,52 +25,122 @@ def make_server(handler, **cfg_kwargs):
     return mcp
 
 
+# -- list / status ----------------------------------------------------------
+
+
+def test_list_services_returns_array():
+    def handler(request):
+        assert request.method == "GET"
+        assert request.url.path == "/api/v2/status/services"
+        return ok(
+            [
+                {"id": 1, "name": "dhcpd", "status": "running"},
+                {"id": 2, "name": "unbound", "status": "stopped"},
+            ]
+        )
+
+    server = make_server(handler)
+    result = call(server, "list_services")
+    assert not result.is_error
+    output = "\n".join(c.text for c in result.content)
+    assert "dhcpd" in output
+    assert "unbound" in output
+
+
+def test_get_service_status_filters_by_name():
+    seen = {"calls": 0}
+
+    def handler(request):
+        assert request.method == "GET"
+        assert request.url.path == "/api/v2/status/services"
+        seen["calls"] += 1
+        return ok(
+            [
+                {"id": 1, "name": "dhcpd", "status": "running"},
+                {"id": 2, "name": "unbound", "status": "stopped"},
+            ]
+        )
+
+    server = make_server(handler)
+    result = call(server, "get_service_status", {"service": "unbound"})
+    assert not result.is_error
+    assert "unbound" in text(result)
+    assert "dhcpd" not in text(result)
+
+
 # -- start/stop services ----------------------------------------------------
 
 
-def test_start_service_sends_service_body():
+def test_start_service_resolves_id_then_posts_action():
     captured = {}
 
     def handler(request):
+        if request.method == "GET":
+            assert request.url.path == "/api/v2/status/services"
+            return ok([{"name": "dhcpd", "id": 1, "status": "stopped"}])
         assert request.method == "POST"
-        assert request.url.path == "/api/v1/services/start/"
+        assert request.url.path == "/api/v2/status/service"
         captured["body"] = json.loads(request.content)
-        return ok([{"name": "dhcpd", "status": "started"}])
+        return ok({"status": "ok"})
 
     server = make_server(handler)
-    result = call(server, "start_service", {"service": "dhcpd"})
+    result = call(server, "start_service", {"service": "dhcpd", "confirm": True})
     assert not result.is_error
-    assert captured["body"] == {"service": "dhcpd"}
+    assert captured["body"] == {"id": 1, "action": "start", "name": "dhcpd"}
 
 
-def test_start_service_without_service_sends_empty_body():
-    captured = {}
-
+def test_start_service_without_service_raises():
     def handler(request):
-        captured["body"] = json.loads(request.content)
-        return ok([{"name": "dhcpd"}])
+        raise AssertionError("API should not be called")
 
     server = make_server(handler)
-    # Starting ALL services is gated: confirm is required when no service
-    # is named.
-    result = call(server, "start_service", {"confirm": True})
-    assert not result.is_error
-    assert captured["body"] == {}
+    with pytest.raises(Exception, match="requires a service name"):
+        call(server, "start_service", {"confirm": True})
 
 
-def test_stop_service_sends_service_body():
+def test_stop_service_resolves_id_then_posts_action():
     captured = {}
 
     def handler(request):
+        if request.method == "GET":
+            assert request.url.path == "/api/v2/status/services"
+            return ok([{"name": "dhcpd", "id": 1, "status": "running"}])
         assert request.method == "POST"
-        assert request.url.path == "/api/v1/services/stop/"
+        assert request.url.path == "/api/v2/status/service"
         captured["body"] = json.loads(request.content)
-        return ok([{"name": "dhcpd", "status": "stopped"}])
+        return ok({"status": "ok"})
 
     server = make_server(handler)
     result = call(server, "stop_service", {"service": "dhcpd", "confirm": True})
     assert not result.is_error
-    assert captured["body"] == {"service": "dhcpd"}
+    assert captured["body"] == {"id": 1, "action": "stop", "name": "dhcpd"}
+
+
+def test_stop_service_without_service_raises():
+    def handler(request):
+        raise AssertionError("API should not be called")
+
+    server = make_server(handler)
+    with pytest.raises(Exception, match="requires a service name"):
+        call(server, "stop_service", {"confirm": True})
+
+
+def test_restart_service_resolves_id_then_posts_action():
+    captured = {}
+
+    def handler(request):
+        if request.method == "GET":
+            assert request.url.path == "/api/v2/status/services"
+            return ok([{"name": "unbound", "id": 2, "status": "running"}])
+        assert request.method == "POST"
+        assert request.url.path == "/api/v2/status/service"
+        captured["body"] = json.loads(request.content)
+        return ok({"status": "ok"})
+
+    server = make_server(handler)
+    result = call(server, "restart_service", {"service": "unbound", "confirm": True})
+    assert not result.is_error
+    assert captured["body"] == {"id": 2, "action": "restart", "name": "unbound"}
 
 
 # -- service watchdog -------------------------------------------------------
@@ -78,7 +148,7 @@ def test_stop_service_sends_service_body():
 
 def test_get_service_watchdog_returns_data():
     def handler(request):
-        assert request.url.path == "/api/v1/services/service_watchdog/"
+        assert request.url.path == "/api/v2/services/service_watchdog"
         return ok({"services": [{"name": "dhcpd", "enabled": True}]})
 
     server = make_server(handler)
@@ -91,15 +161,15 @@ def test_update_service_watchdog_sends_fields():
     captured = {}
 
     def handler(request):
-        assert request.method == "PUT"
-        assert request.url.path == "/api/v1/services/service_watchdog/"
+        assert request.method == "PATCH"
+        assert request.url.path == "/api/v2/services/service_watchdog"
         captured["body"] = json.loads(request.content)
         return ok({"services": [{"name": "dhcpd"}]})
 
     server = make_server(handler)
     result = call(server, "update_service_watchdog", {"fields": {"services": [{"name": "dhcpd"}]}})
     assert not result.is_error
-    # v1's watchdog field is 'services' (array of objects)
+    # v2's watchdog field is 'services' (array of objects)
     assert captured["body"] == {"services": [{"name": "dhcpd"}]}
 
 
@@ -108,7 +178,7 @@ def test_update_service_watchdog_sends_fields():
 
 def test_get_sshd_settings_returns_data():
     def handler(request):
-        assert request.url.path == "/api/v1/services/sshd/"
+        assert request.url.path == "/api/v2/services/ssh"
         return ok({"enable": True, "port": 22})
 
     server = make_server(handler)
@@ -121,8 +191,8 @@ def test_update_sshd_settings_sends_fields():
     captured = {}
 
     def handler(request):
-        assert request.method == "PUT"
-        assert request.url.path == "/api/v1/services/sshd/"
+        assert request.method == "PATCH"
+        assert request.url.path == "/api/v2/services/ssh"
         captured["body"] = json.loads(request.content)
         return ok({"enable": True, "port": 2222})
 
@@ -132,42 +202,40 @@ def test_update_sshd_settings_sends_fields():
     assert captured["body"] == {"enable": True, "port": 2222}
 
 
-# -- ddns -------------------------------------------------------------------
-
-
-def test_get_ddns_settings_returns_data():
-    def handler(request):
-        assert request.url.path == "/api/v1/services/ddns/"
-        return ok({"dnsupdate": [{"host": "home.example.com"}]})
-
-    server = make_server(handler)
-    result = call(server, "get_ddns_settings")
-    assert not result.is_error
-    assert "home.example.com" in text(result)
-
-
 # -- syslogd / dpinger ------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "tool_name,path",
+    "tool_name,args,service_name,action",
     [
-        ("restart_syslogd", "/api/v1/services/syslogd/restart/"),
-        ("start_syslogd", "/api/v1/services/syslogd/start/"),
-        ("stop_syslogd", "/api/v1/services/syslogd/stop/"),
-        ("restart_dpinger", "/api/v1/services/dpinger/restart/"),
-        ("start_dpinger", "/api/v1/services/dpinger/start/"),
-        ("stop_dpinger", "/api/v1/services/dpinger/stop/"),
+        ("restart_syslogd", {"confirm": True}, "syslogd", "restart"),
+        ("start_syslogd", {}, "syslogd", "start"),
+        ("stop_syslogd", {"confirm": True}, "syslogd", "stop"),
+        ("restart_dpinger", {"confirm": True}, "dpinger", "restart"),
+        ("start_dpinger", {}, "dpinger", "start"),
+        ("stop_dpinger", {"confirm": True}, "dpinger", "stop"),
     ],
 )
-def test_service_control_tools_post_to_correct_path(tool_name, path):
+def test_service_control_tools_resolve_id_then_post(tool_name, args, service_name, action):
     calls = []
 
     def handler(request):
-        calls.append((request.method, request.url.path))
+        if request.url.path == "/api/v2/status/services":
+            return ok(
+                [
+                    {"name": "syslogd", "id": 11, "status": "running"},
+                    {"name": "dpinger", "id": 12, "status": "running"},
+                ]
+            )
+        calls.append((request.method, request.url.path, json.loads(request.content)))
         return ok({"status": "ok"})
 
     server = make_server(handler)
-    result = call(server, tool_name, {"confirm": True})
+    result = call(server, tool_name, args)
     assert not result.is_error
-    assert ("POST", path) in calls
+    expected_id = 11 if service_name == "syslogd" else 12
+    assert (
+        "POST",
+        "/api/v2/status/service",
+        {"id": expected_id, "action": action, "name": service_name},
+    ) in calls

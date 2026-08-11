@@ -13,17 +13,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def get_dns_settings() -> dict:
         """Get the system DNS server settings (upstream DNS servers, domain)."""
-        return ctx.client.get("/system/dns/")
+        return ctx.client.get("/system/dns")
 
     @mcp.tool()
     def get_dns_resolver() -> dict:
         """Get the DNS Resolver (Unbound) configuration."""
-        return ctx.client.get("/services/unbound/")
-
-    @mcp.tool()
-    def get_dns_forwarder() -> dict:
-        """Get the DNS Forwarder (dnsmasq) configuration."""
-        return ctx.client.get("/services/dnsmasq/")
+        return ctx.client.get("/services/dns_resolver/settings")
 
     @mcp.tool()
     @mutating(ctx, "update_dns_settings")
@@ -36,18 +31,14 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
 
         Args:
             servers: DNS servers to assign the system (replaces existing
-                values). Sent as ``dnsserver`` — the v1 key.
-            domain: Optional domain name. v1's PUT /system/dns does not
-                document domain/search; they are sent only if provided and
-                ignored by the API.
-            search: Optional search domains. Not supported by v1 (see domain).
+                values). Sent as ``dnsserver``.
+            domain: Optional domain name. Not part of the v2 SystemDNS
+                schema; accepted for signature compatibility but not sent.
+            search: Optional search domains. Not part of the v2 SystemDNS
+                schema; accepted for signature compatibility but not sent.
         """
         payload: dict = {"dnsserver": servers}
-        if domain is not None:
-            payload["domain"] = domain
-        if search is not None:
-            payload["search"] = search
-        return ctx.client.put("/system/dns/", json=payload)
+        return ctx.client.patch("/system/dns", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "update_dns_resolver")
@@ -61,39 +52,26 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 regdhcpstatic, outgoing, custom_options) pass through to
                 the API.
         """
-        return ctx.client.put("/services/unbound/", json=fields or {})
-
-    @mcp.tool()
-    @mutating(ctx, "update_dns_forwarder")
-    def update_dns_forwarder(fields: dict[str, Any] | None = None) -> dict:
-        """Update DNS Forwarder (dnsmasq) settings.
-
-        Args:
-            fields: dnsmasq settings to change. Known fields: enable
-                (bool), port (int), domain (str), interface (array),
-                dhcpfirst (str), dhcplast (str). Other settings pass
-                through to the API.
-        """
-        return ctx.client.put("/services/dnsmasq/", json=fields or {})
+        return ctx.client.patch("/services/dns_resolver/settings", json=fields or {})
 
     @mcp.tool()
     @mutating(ctx, "apply_dns_resolver")
     def apply_dns_resolver() -> dict:
         """Apply pending DNS Resolver (Unbound) configuration changes."""
-        return ctx.client.post("/services/unbound/apply/")
+        return ctx.client.post("/services/dns_resolver/apply")
 
     @mcp.tool()
     @mutating(ctx, "apply_dns_forwarder")
     def apply_dns_forwarder() -> dict:
         """Apply pending DNS Forwarder (dnsmasq) configuration changes."""
-        return ctx.client.post("/services/dnsmasq/apply/")
+        return ctx.client.post("/services/dns_forwarder/apply")
 
     # -- dnsmasq host overrides --------------------------------------------
 
     @mcp.tool()
     def list_dnsmasq_host_overrides() -> list:
         """List DNS Forwarder (dnsmasq) host overrides."""
-        return ctx.client.get_all("/services/dnsmasq/host_override/")
+        return ctx.client.get_all("/services/dns_forwarder/host_overrides")
 
     @mcp.tool()
     @mutating(ctx, "create_dnsmasq_host_override")
@@ -112,7 +90,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         payload: dict = {"host": host, "ip": ip, "domain": domain}
         payload.update(fields or {})
-        return ctx.client.post("/services/dnsmasq/host_override/", json=payload)
+        return ctx.client.post("/services/dns_forwarder/host_override", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "update_dnsmasq_host_override")
@@ -127,11 +105,11 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             fields: Fields to change (host, domain, ip, descr, aliases,
                 apply).
 
-        v1 targets the override via ``id`` in the JSON body.
+        v2 targets the override via ``id`` in the JSON body.
         """
         payload: dict = {"id": override_id}
         payload.update(fields or {})
-        return ctx.client.put("/services/dnsmasq/host_override/", json=payload)
+        return ctx.client.patch("/services/dns_forwarder/host_override", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_dnsmasq_host_override")
@@ -142,14 +120,14 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             override_id: ID of the host override to delete.
             confirm: Must be True to proceed.
 
-        v1 targets the override via the ``id`` query param.
+        v2 targets the override via the ``id`` query param.
         """
         ctx.safety.require_confirm(confirm, f"delete dnsmasq host override {override_id}")
         backup = ctx.safety.backup_config(ctx.client)
         result = ctx.client.delete(
-            "/services/dnsmasq/host_override/", params={"id": override_id}
+            "/services/dns_forwarder/host_override", params={"id": override_id}
         )
-        
+
         return result
 
     @mcp.tool()
@@ -165,17 +143,19 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             domain: Domain of the alias. The API requires this field; pass
                 an empty string for a bare hostname.
         """
-        payload: dict = {"id": override_id, "host": host}
+        payload: dict = {"parent_id": override_id, "host": host}
         if domain is not None:
             payload["domain"] = domain
-        return ctx.client.post("/services/dnsmasq/host_override/alias/", json=payload)
+        return ctx.client.post(
+            "/services/dns_forwarder/host_override/alias", json=payload
+        )
 
     # -- unbound host overrides --------------------------------------------
 
     @mcp.tool()
     def list_unbound_host_overrides() -> list:
         """List DNS Resolver (Unbound) host overrides."""
-        return ctx.client.get_all("/services/unbound/host_override/")
+        return ctx.client.get_all("/services/dns_resolver/host_overrides")
 
     @mcp.tool()
     @mutating(ctx, "create_unbound_host_override")
@@ -193,9 +173,10 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             fields: Additional fields: descr (str), aliases (array),
                 apply (bool).
         """
-        payload: dict = {"host": host, "ip": ip, "domain": domain}
+        ip_list = ip if isinstance(ip, list) else [ip]
+        payload: dict = {"host": host, "ip": ip_list, "domain": domain}
         payload.update(fields or {})
-        return ctx.client.post("/services/unbound/host_override/", json=payload)
+        return ctx.client.post("/services/dns_resolver/host_override", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "update_unbound_host_override")
@@ -210,11 +191,11 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             fields: Fields to change (host, domain, ip, descr, aliases,
                 apply).
 
-        v1 targets the override via ``id`` in the JSON body.
+        v2 targets the override via ``id`` in the JSON body.
         """
         payload: dict = {"id": override_id}
         payload.update(fields or {})
-        return ctx.client.put("/services/unbound/host_override/", json=payload)
+        return ctx.client.patch("/services/dns_resolver/host_override", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_unbound_host_override")
@@ -225,14 +206,14 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             override_id: ID of the host override to delete.
             confirm: Must be True to proceed.
 
-        v1 targets the override via the ``id`` query param.
+        v2 targets the override via the ``id`` query param.
         """
         ctx.safety.require_confirm(confirm, f"delete unbound host override {override_id}")
         backup = ctx.safety.backup_config(ctx.client)
         result = ctx.client.delete(
-            "/services/unbound/host_override/", params={"id": override_id}
+            "/services/dns_resolver/host_override", params={"id": override_id}
         )
-        
+
         return result
 
     @mcp.tool()
@@ -248,10 +229,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             domain: Domain of the alias. The API requires this field; pass
                 an empty string for a bare hostname.
         """
-        payload: dict = {"id": override_id, "host": host}
+        payload: dict = {"parent_id": override_id, "host": host}
         if domain is not None:
             payload["domain"] = domain
-        return ctx.client.post("/services/unbound/host_override/alias/", json=payload)
+        return ctx.client.post(
+            "/services/dns_resolver/host_override/alias", json=payload
+        )
 
     @mcp.tool()
     @mutating(ctx, "flush_unbound_host_overrides")
@@ -261,15 +244,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         Args:
             confirm: Must be True to proceed.
 
-        v1 replaces the collection via PUT with an empty ``host_overrides``
-        array.
+        v2 deletes the whole collection via DELETE on the plural endpoint.
         """
         ctx.safety.require_confirm(confirm, "flush all unbound host overrides")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.put(
-            "/services/unbound/host_override/flush/", json={"host_overrides": []}
-        )
-        
+        result = ctx.client.delete("/services/dns_resolver/host_overrides")
+
         return result
 
     # -- unbound access lists ----------------------------------------------
@@ -277,7 +257,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_unbound_access_lists() -> list:
         """List DNS Resolver (Unbound) access lists."""
-        return ctx.client.get_all("/services/unbound/access_list/")
+        return ctx.client.get_all("/services/dns_resolver/access_lists")
 
     @mcp.tool()
     @mutating(ctx, "create_unbound_access_list")
@@ -290,17 +270,25 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Create a DNS Resolver (Unbound) access list.
 
         Args:
-            name: Name for the access list. Sent as ``aclname`` — the v1 key.
+            name: Name for the access list. Sent as ``name``.
             aclaction: allow, deny, refuse, 'allow snoop', 'deny nonlocal',
-                or 'refuse nonlocal'. Required by the API.
+                or 'refuse nonlocal'. Required by the API. Sent as
+                ``action``.
             row: Array of network objects the list matches (required by
-                the API), e.g. [{"acl_network": "192.168.1.0/24",
-                "mask": 24, "description": "LAN"}].
+                the API), e.g. [{"network": "192.168.1.0/24",
+                "mask": 24, "description": "LAN"}]. Sent as ``networks``;
+                the v1 ``acl_network`` key is remapped to ``network``.
             fields: Additional fields: description (str), apply (bool).
         """
-        payload: dict = {"aclname": name, "aclaction": aclaction, "row": row}
+        networks = []
+        for item in row:
+            entry = dict(item)
+            if "acl_network" in entry:
+                entry["network"] = entry.pop("acl_network")
+            networks.append(entry)
+        payload: dict = {"name": name, "action": aclaction, "networks": networks}
         payload.update(fields or {})
-        return ctx.client.post("/services/unbound/access_list/", json=payload)
+        return ctx.client.post("/services/dns_resolver/access_list", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "update_unbound_access_list")
@@ -312,14 +300,23 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         Args:
             list_id: ID of the access list to update (from
                 list_unbound_access_lists).
-            fields: Fields to change (aclname, aclaction, row,
-                description, apply).
+            fields: Fields to change (name, action, networks,
+                description, apply). The v1 keys aclname, aclaction and
+                row are remapped to name, action and networks.
 
-        v1 targets the list via ``id`` in the JSON body.
+        v2 targets the list via ``id`` in the JSON body.
         """
         payload: dict = {"id": list_id}
-        payload.update(fields or {})
-        return ctx.client.put("/services/unbound/access_list/", json=payload)
+        for key, value in (fields or {}).items():
+            if key == "aclname":
+                payload["name"] = value
+            elif key == "aclaction":
+                payload["action"] = value
+            elif key == "row":
+                payload["networks"] = value
+            else:
+                payload[key] = value
+        return ctx.client.patch("/services/dns_resolver/access_list", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_unbound_access_list")
@@ -330,14 +327,14 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             list_id: ID of the access list to delete.
             confirm: Must be True to proceed.
 
-        v1 targets the list via the ``id`` query param.
+        v2 targets the list via the ``id`` query param.
         """
         ctx.safety.require_confirm(confirm, f"delete unbound access list {list_id}")
         backup = ctx.safety.backup_config(ctx.client)
         result = ctx.client.delete(
-            "/services/unbound/access_list/", params={"id": list_id}
+            "/services/dns_resolver/access_list", params={"id": list_id}
         )
-        
+
         return result
 
     @mcp.tool()
@@ -349,15 +346,16 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
 
         Args:
             list_id: ID of the access list to add the row to.
-            row: Network address to match. Sent as ``acl_network`` — the
-                v1 key.
+            row: Network address to match. Sent as ``network``.
             mask: Network mask (0-32 for IPv4, 0-128 for IPv6). Required
                 by the API.
             fields: Additional fields: description (str), apply (bool).
         """
-        payload: dict = {"id": list_id, "acl_network": row, "mask": mask}
+        payload: dict = {"parent_id": list_id, "network": row, "mask": mask}
         payload.update(fields or {})
-        return ctx.client.post("/services/unbound/access_list/row/", json=payload)
+        return ctx.client.post(
+            "/services/dns_resolver/access_list/network", json=payload
+        )
 
     @mcp.tool()
     @mutating(ctx, "delete_unbound_access_list_row")
@@ -368,19 +366,19 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
 
         Args:
             list_id: ID of the access list the row belongs to.
-            row_id: Index of the row within the access list (from
+            row_id: ID of the row within the access list (from
                 list_unbound_access_lists).
             confirm: Must be True to proceed.
 
-        v1 targets the row via the ``id`` and ``row`` query params.
+        v2 targets the row via the ``parent_id`` and ``id`` query params.
         """
         ctx.safety.require_confirm(
             confirm, f"delete row {row_id} from unbound access list {list_id}"
         )
         backup = ctx.safety.backup_config(ctx.client)
         result = ctx.client.delete(
-            "/services/unbound/access_list/row/",
-            params={"id": list_id, "row": row_id},
+            "/services/dns_resolver/access_list/network",
+            params={"parent_id": list_id, "id": row_id},
         )
-        
+
         return result

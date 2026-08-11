@@ -1,4 +1,4 @@
-"""Service tools: list services, status, restart, start/stop, watchdog, sshd, ddns, syslogd, dpinger."""
+"""Service tools: list services, status, restart, start/stop, watchdog, sshd, syslogd, dpinger."""
 
 from __future__ import annotations
 
@@ -9,21 +9,39 @@ from mcp.server import MCPServer
 from ..safety import ToolContext, mutating
 
 
+def _service_id(ctx: ToolContext, name: str) -> int:
+    """Look up a service's numeric id by name.
+
+    v2 targets services by numeric id (``POST /status/service`` with
+    ``{"id": <id>, "action": ...}``), so callers resolve the name first.
+    """
+    for entry in ctx.client.get_all("/status/services"):
+        if entry.get("name") == name:
+            return entry["id"]
+    raise ValueError(f"Service '{name}' not found")
+
+
+def _service_action(ctx: ToolContext, name: str, action: str) -> dict:
+    """Perform start/stop/restart on a single service by name."""
+    return ctx.client.post(
+        "/status/service",
+        json={"id": _service_id(ctx, name), "action": action, "name": name},
+    )
 
 
 def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_services() -> list:
         """List all pfSense services and their status."""
-        return ctx.client.get_all("/services/")
+        return ctx.client.get_all("/status/services")
 
     @mcp.tool()
     def get_service_status(service: str) -> dict:
         """Get the status of a single service (e.g. 'dhcpd', 'unbound', 'sshd')."""
-        for entry in ctx.client.get_all("/services/"):
+        for entry in ctx.client.get_all("/status/services"):
             if entry.get("name") == service:
                 return entry
-        names = ", ".join(e.get("name", "?") for e in ctx.client.get_all("/services/"))
+        names = ", ".join(e.get("name", "?") for e in ctx.client.get_all("/status/services"))
         raise ValueError(f"Service '{service}' not found. Known services: {names}")
 
     @mcp.tool()
@@ -36,48 +54,50 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             confirm: Must be True to proceed.
         """
         ctx.safety.require_confirm(confirm, f"restart service {service}")
-        return ctx.client.post("/services/restart/", json={"service": service})
+        return _service_action(ctx, service, "restart")
 
     @mcp.tool()
     @mutating(ctx, "start_service")
     def start_service(service: str | None = None, confirm: bool = False) -> dict:
-        """Start pfSense services.
+        """Start a pfSense service.
 
         Args:
-            service: Name of a single service to start (e.g. 'dhcpd',
-                'unbound'). If omitted, all services are started.
-            confirm: Must be True when ``service`` is omitted (the
-                all-services case is disruptive).
-
-        Note: the v1 API ignores the ``service`` field and always starts
-        ALL services — pass it only for clarity.
+            service: Name of the service to start (e.g. 'dhcpd',
+                'unbound'). Required — the v2 API acts on one service at a
+                time and has no "start all" operation.
+            confirm: Must be True to proceed.
         """
         if not service:
-            ctx.safety.require_confirm(confirm, "start ALL services")
-        body = {"service": service} if service else {}
-        return ctx.client.post("/services/start/", json=body)
+            raise ValueError(
+                "start_service requires a service name — the v2 API has no "
+                "'start all services' operation"
+            )
+        ctx.safety.require_confirm(confirm, f"start service {service}")
+        return _service_action(ctx, service, "start")
 
     @mcp.tool()
     @mutating(ctx, "stop_service")
     def stop_service(service: str | None = None, confirm: bool = False) -> dict:
-        """Stop pfSense services. Requires confirm=True.
+        """Stop a pfSense service. Requires confirm=True.
 
         Args:
-            service: Name of a single service to stop (e.g. 'dhcpd',
-                'unbound'). If omitted, all services are stopped.
+            service: Name of the service to stop (e.g. 'dhcpd',
+                'unbound'). Required — the v2 API acts on one service at a
+                time and has no "stop all" operation.
             confirm: Must be True to proceed.
-
-        Note: the v1 API ignores the ``service`` field and always stops
-        ALL services — pass it only for clarity.
         """
-        ctx.safety.require_confirm(confirm, f"stop service {service or 'ALL services'}")
-        body = {"service": service} if service else {}
-        return ctx.client.post("/services/stop/", json=body)
+        if not service:
+            raise ValueError(
+                "stop_service requires a service name — the v2 API has no "
+                "'stop all services' operation"
+            )
+        ctx.safety.require_confirm(confirm, f"stop service {service}")
+        return _service_action(ctx, service, "stop")
 
     @mcp.tool()
     def get_service_watchdog() -> dict:
         """Get the Service Watchdog configuration."""
-        return ctx.client.get("/services/service_watchdog/")
+        return ctx.client.get("/services/service_watchdog")
 
     @mcp.tool()
     @mutating(ctx, "update_service_watchdog")
@@ -89,12 +109,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 ``services`` — an array of objects naming the services
                 Service Watchdog will monitor and restart on crash.
         """
-        return ctx.client.put("/services/service_watchdog/", json=fields or {})
+        return ctx.client.patch("/services/service_watchdog", json=fields or {})
 
     @mcp.tool()
     def get_sshd_settings() -> dict:
         """Get the Secure Shell (sshd) configuration."""
-        return ctx.client.get("/services/sshd/")
+        return ctx.client.get("/services/ssh")
 
     @mcp.tool()
     @mutating(ctx, "update_sshd_settings")
@@ -106,49 +126,44 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 sshdagentforwarding (bool), sshdkeyonly ('disabled',
                 'enabled' or 'both').
         """
-        return ctx.client.put("/services/sshd/", json=fields or {})
-
-    @mcp.tool()
-    def get_ddns_settings() -> dict:
-        """Get the dynamic DNS (DDNS) configuration."""
-        return ctx.client.get("/services/ddns/")
+        return ctx.client.patch("/services/ssh", json=fields or {})
 
     @mcp.tool()
     @mutating(ctx, "restart_syslogd")
     def restart_syslogd(confirm: bool = False) -> dict:
         """Restart the System Logger (syslogd) service. Requires confirm=True."""
         ctx.safety.require_confirm(confirm, "restart syslogd")
-        return ctx.client.post("/services/syslogd/restart/")
+        return _service_action(ctx, "syslogd", "restart")
 
     @mcp.tool()
     @mutating(ctx, "start_syslogd")
     def start_syslogd() -> dict:
         """Start the System Logger (syslogd) service."""
-        return ctx.client.post("/services/syslogd/start/")
+        return _service_action(ctx, "syslogd", "start")
 
     @mcp.tool()
     @mutating(ctx, "stop_syslogd")
     def stop_syslogd(confirm: bool = False) -> dict:
         """Stop the System Logger (syslogd) service. Requires confirm=True."""
         ctx.safety.require_confirm(confirm, "stop syslogd")
-        return ctx.client.post("/services/syslogd/stop/")
+        return _service_action(ctx, "syslogd", "stop")
 
     @mcp.tool()
     @mutating(ctx, "restart_dpinger")
     def restart_dpinger(confirm: bool = False) -> dict:
         """Restart the Gateway Monitoring (dpinger) service. Requires confirm=True."""
         ctx.safety.require_confirm(confirm, "restart dpinger")
-        return ctx.client.post("/services/dpinger/restart/")
+        return _service_action(ctx, "dpinger", "restart")
 
     @mcp.tool()
     @mutating(ctx, "start_dpinger")
     def start_dpinger() -> dict:
         """Start the Gateway Monitoring (dpinger) service."""
-        return ctx.client.post("/services/dpinger/start/")
+        return _service_action(ctx, "dpinger", "start")
 
     @mcp.tool()
     @mutating(ctx, "stop_dpinger")
     def stop_dpinger(confirm: bool = False) -> dict:
         """Stop the Gateway Monitoring (dpinger) service. Requires confirm=True."""
         ctx.safety.require_confirm(confirm, "stop dpinger")
-        return ctx.client.post("/services/dpinger/stop/")
+        return _service_action(ctx, "dpinger", "stop")

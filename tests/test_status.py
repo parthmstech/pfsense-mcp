@@ -30,7 +30,8 @@ def make_server(handler, **cfg_kwargs):
 
 def test_get_carp_status_returns_data():
     def handler(request):
-        assert request.url.path == "/api/v1/status/carp/"
+        assert request.method == "GET"
+        assert request.url.path == "/api/v2/status/carp"
         return ok({"enable": True, "maintenance_mode": False, "carp": []})
 
     server = make_server(handler)
@@ -39,14 +40,18 @@ def test_get_carp_status_returns_data():
     assert "maintenance_mode" in text(result)
 
 
-def test_update_carp_status_sends_fields():
+def test_update_carp_status_gets_then_patches_merged():
     captured = {}
+    seen = []
 
     def handler(request):
-        assert request.method == "PUT"
-        assert request.url.path == "/api/v1/status/carp/"
+        seen.append(request.method)
+        if request.method == "GET":
+            # the tool reads the current status and merges the new fields
+            return ok({"enable": False, "maintenance_mode": False, "carp": [{"vhid": 1}]})
+        assert request.url.path == "/api/v2/status/carp"
         captured["body"] = json.loads(request.content)
-        return ok({"enable": True, "maintenance_mode": True})
+        return ok({"enable": True, "maintenance_mode": True, "carp": [{"vhid": 1}]})
 
     server = make_server(handler)
     result = call(
@@ -55,8 +60,14 @@ def test_update_carp_status_sends_fields():
         {"fields": {"enable": True, "maintenance_mode": True}},
     )
     assert not result.is_error
-    # v1's contract fields are enable and maintenance_mode
-    assert captured["body"] == {"enable": True, "maintenance_mode": True}
+    # the v2 PATCH contract requires both enable and maintenance_mode,
+    # so the tool GETs first, then PATCHes the merged object
+    assert seen == ["GET", "PATCH"]
+    assert captured["body"] == {
+        "enable": True,
+        "maintenance_mode": True,
+        "carp": [{"vhid": 1}],
+    }
 
 
 # -- logs -------------------------------------------------------------------
@@ -65,10 +76,10 @@ def test_update_carp_status_sends_fields():
 @pytest.mark.parametrize(
     "tool_name,path",
     [
-        ("get_config_history", "/api/v1/status/log/config_history/"),
-        ("get_dhcp_log", "/api/v1/status/log/dhcp/"),
-        ("get_firewall_log", "/api/v1/status/log/firewall/"),
-        ("get_system_log", "/api/v1/status/log/system/"),
+        ("get_config_history", "/api/v2/diagnostics/config_history/revisions"),
+        ("get_dhcp_log", "/api/v2/status/logs/dhcp"),
+        ("get_firewall_log", "/api/v2/status/logs/firewall"),
+        ("get_system_log", "/api/v2/status/logs/system"),
     ],
 )
 def test_log_read_tools_get_correct_path(tool_name, path):
@@ -86,20 +97,24 @@ def test_log_read_tools_get_correct_path(tool_name, path):
 # -- log settings -----------------------------------------------------------
 
 
-def test_update_log_settings_sends_fields():
+def test_update_log_settings_patches_fields():
     captured = {}
 
     def handler(request):
-        assert request.method == "PUT"
-        assert request.url.path == "/api/v1/status/log/settings/"
+        assert request.method == "PATCH"
+        assert request.url.path == "/api/v2/status/logs/settings"
         captured["body"] = json.loads(request.content)
-        return ok({"reverse": True, "nentries": 50})
+        return ok({"reverseorder": True, "nentries": 50})
 
     server = make_server(handler)
     result = call(
         server,
         "update_log_settings",
-        {"fields": {"reverse": True, "nentries": 50}},
+        {"fields": {"reverseorder": True, "nentries": 50, "logfilesize": 500000}},
     )
     assert not result.is_error
-    assert captured["body"] == {"reverse": True, "nentries": 50}
+    assert captured["body"] == {
+        "reverseorder": True,
+        "nentries": 50,
+        "logfilesize": 500000,
+    }

@@ -1,24 +1,20 @@
-"""WireGuard tools: tunnels and peers via system/config read-modify-write.
+"""WireGuard tools: tunnels and peers via the native v2 REST API endpoints.
 
-The v1 REST API has no WireGuard endpoints, so every tool reads the full
-config from ``GET /system/config/``, mutates the WireGuard section, and
-writes it back with ``PUT /system/config/``.
+The v2 REST API (pfSense-pkg-RESTAPI 2.10) has native WireGuard endpoints
+(``/vpn/wireguard/tunnel(s)``, ``/peer(s)``, ``/settings``, ``/apply``), so
+these tools no longer read-modify-write the full config. Mutations send
+``apply: true`` so changes take effect immediately.
 
-Config location: pfSense 2.7's official WireGuard package stores its
-configuration under ``installedpackages.wireguard``, with list elements
-keyed ``item`` (``tunnels.item`` / ``peers.item``). ``item`` is a core
-pfSense list tag (``xmlparse.inc`` ``listtags()``), so the lists serialize
-as valid repeated ``<item>`` XML elements.
-
-The old 2.5-era top-level ``wireguard.peers.peer`` schema is NOT used: 2.7
-does not read it, and core pfSense cannot serialize it — ``peer`` is not a
-registered list tag, so a non-empty peer list would be emitted as an
-invalid ``<peer><0>`` element. pfSense's ``save_config()`` then fails XML
-validation, auto-restores the previous config, and (with the v1.9.0 API
-package) can leave a stale ``/tmp/.api.write_config.lock`` that silently
-drops every subsequent config write. These tools read and write the 2.7
-schema only, and drop a legacy top-level ``wireguard`` section when they
-write.
+v2 notes:
+- Tunnel names are auto-assigned by pfSense (``tun_wg0``, ``tun_wg1``, ...)
+  and cannot be set or changed — the ``name`` argument to
+  ``create_wireguard_tunnel`` is accepted for API compatibility but ignored;
+  the created tunnel's real name comes back in the response.
+- ``allowedips`` is an array of CIDR strings (v1 stored a nested row
+  structure); the tools accept the same comma-separated string as v1 and
+  split it.
+- A tunnel that still has peers cannot be deleted (foreign-key check), so
+  ``delete_wireguard_tunnel`` removes the tunnel's peers first.
 """
 
 from __future__ import annotations
@@ -96,76 +92,31 @@ def _without_secrets(item: dict) -> dict:
     return out
 
 
-def _get_config(ctx: ToolContext) -> dict:
-    """Fetch the full pfSense config object."""
-    data = ctx.client.get("/system/config/")
-    if not isinstance(data, dict):
-        raise ValueError(
-            "Unexpected response from /system/config/ (expected a config object)"
-        )
-    return data
+def _split_cidrs(cidrs: str) -> list[str]:
+    """Split a comma-separated CIDR string into a plain list of CIDR strings."""
+    return [c.strip() for c in (cidrs or "").split(",") if c.strip()]
 
 
-def _ensure_wireguard(data: dict) -> None:
-    """Create the installedpackages/wireguard/tunnels|peers/item structure.
+def _address_rows(cidrs: str) -> list[dict[str, Any]]:
+    """Convert '10.0.0.1/24,fd00::1/64' into v2 WireGuard address objects.
 
-    pfSense serializes empty XML elements as ``""`` strings (e.g.
-    ``"item": ""``, ``"wireguard": ""``) — normalize those to the
-    dict/list shapes the tools expect. Also drops a legacy top-level
-    ``wireguard`` section (2.5-era schema) on the first write.
+    v2 expects ``[{"address": "10.0.0.1", "mask": 24}, ...]`` — a bare
+    string list fails validation with FIELD_INVALID_TYPE.
     """
-    pkgs = data.setdefault("installedpackages", {})
-    if not isinstance(pkgs, dict):
-        pkgs = data["installedpackages"] = {}
-    wg = pkgs.setdefault("wireguard", {})
-    if not isinstance(wg, dict):
-        wg = pkgs["wireguard"] = {}
-    for section in ("tunnels", "peers"):
-        container = wg.setdefault(section, {})
-        if not isinstance(container, dict):
-            container = wg[section] = {}
-        if not isinstance(container.setdefault("item", []), list):
-            container["item"] = []
-    data.pop("wireguard", None)  # legacy 2.5-era location, unused by 2.7
-
-
-def _dict_at(data: dict, *path: str) -> dict:
-    """Walk a dict chain, returning {} on any missing/non-dict value."""
-    node: Any = data
-    for key in path:
-        if not isinstance(node, dict):
-            return {}
-        node = node.get(key)
-    return node if isinstance(node, dict) else {}
-
-
-def _tunnels(data: dict) -> list:
-    """Read the tunnel list, tolerating pfSense's '' empty-element values."""
-    value = _dict_at(data, "installedpackages", "wireguard", "tunnels").get("item") or []
-    return value if isinstance(value, list) else []
-
-
-def _peers(data: dict) -> list:
-    """Read the peer list, tolerating pfSense's '' empty-element values."""
-    value = _dict_at(data, "installedpackages", "wireguard", "peers").get("item") or []
-    return value if isinstance(value, list) else []
-
-
-# Tool-facing field name -> config key (pfSense 2.7 WireGuard package schema)
-_TUNNEL_FIELDS = {"port": "listenport"}
-_PEER_FIELDS = {"tunnel": "tun", "keepalive": "persistentkeepalive"}
-
-
-def _map_fields(fields: dict[str, Any], mapping: dict[str, str]) -> dict[str, Any]:
-    """Translate tool-facing field names to config keys."""
-    return {mapping.get(k, k): v for k, v in (fields or {}).items()}
+    rows: list[dict[str, Any]] = []
+    for cidr in _split_cidrs(cidrs):
+        if "/" in cidr:
+            addr, mask = cidr.rsplit("/", 1)
+            rows.append({"address": addr, "mask": int(mask)})
+        else:
+            rows.append({"address": cidr, "mask": 32})
+    return rows
 
 
 def _split_endpoint(endpoint: str) -> tuple[str, str]:
     """Split a 'host:port' endpoint into (host, port).
 
-    pfSense 2.7 stores the endpoint host and UDP port as separate fields;
-    an empty endpoint means a dynamic peer. IPv6 literals are returned
+    An empty endpoint means a dynamic peer. IPv6 literals are returned
     unsplit (no port).
     """
     if endpoint and endpoint.count(":") == 1:
@@ -175,53 +126,40 @@ def _split_endpoint(endpoint: str) -> tuple[str, str]:
     return endpoint, ""
 
 
-def _allowedips_to_rows(allowedips: str) -> list[dict]:
-    """Convert a CIDR list ('10.0.0.2/32, 10.0.1.0/24') to the package's
-    allowedips.row structure ([{'address': ..., 'mask': ...}])."""
-    rows = []
-    for cidr in (allowedips or "").split(","):
-        cidr = cidr.strip()
-        if not cidr:
-            continue
-        if "/" in cidr:
-            address, mask = cidr.rsplit("/", 1)
-            rows.append({"address": address.strip(), "mask": mask.strip()})
-        else:
-            # Unmasked addresses default to a host route: /32 for IPv4,
-            # /128 for IPv6.
-            default_mask = "128" if ":" in cidr else "32"
-            rows.append({"address": cidr, "mask": default_mask})
-    return rows
+def _as_int(value: Any) -> int | None:
+    """Convert an empty/None value to None, otherwise int()."""
+    if value in (None, ""):
+        return None
+    return int(value)
 
 
-def _rows_to_allowedips(peer: dict) -> str:
-    """Flatten a stored allowedips.row back to a CIDR string for display."""
-    allowedips = peer.get("allowedips")
-    if not isinstance(allowedips, dict):
-        return ""
-    rows = allowedips.get("row") or []
-    if not isinstance(rows, list):
-        return ""
-    return ", ".join(
-        f"{r.get('address')}/{r.get('mask')}" for r in rows if r.get("address")
-    )
+def _as_bool(value: Any) -> bool:
+    """Normalize a bool or 'yes'/'no'/'true'/'false' string to a bool."""
+    if isinstance(value, bool):
+        return value
+    return str(value).lower() in ("yes", "true", "1", "on")
 
 
-def _with_flattened_allowedips(peer: dict) -> dict:
-    """Return a peer dict with allowedips flattened to a CIDR string."""
-    return {**peer, "allowedips": _rows_to_allowedips(peer)}
+def _tunnels(ctx: ToolContext) -> list:
+    """Fetch all WireGuard tunnels (v2 list endpoint, no limit)."""
+    return ctx.client.get_all("/vpn/wireguard/tunnels")
+
+
+def _peers(ctx: ToolContext) -> list:
+    """Fetch all WireGuard peers (v2 list endpoint, no limit)."""
+    return ctx.client.get_all("/vpn/wireguard/peers")
 
 
 def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_wireguard_tunnels() -> list:
         """List all WireGuard tunnels (private keys redacted)."""
-        return [_without_secrets(t) for t in _tunnels(_get_config(ctx))]
+        return [_without_secrets(t) for t in _tunnels(ctx)]
 
     @mcp.tool()
     def get_wireguard_tunnel(name: str) -> dict:
         """Get a single WireGuard tunnel by name (private key redacted)."""
-        for tunnel in _tunnels(_get_config(ctx)):
+        for tunnel in _tunnels(ctx):
             if tunnel.get("name") == name:
                 return _without_secrets(tunnel)
         raise ValueError(f"WireGuard tunnel '{name}' not found")
@@ -241,7 +179,9 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Create a WireGuard tunnel.
 
         Args:
-            name: Tunnel name (e.g. 'wg0').
+            name: Tunnel name (e.g. 'wg0'). pfSense auto-assigns the
+                interface name (tun_wg0, tun_wg1, ...) and ignores this
+                value — the real name is returned in the response.
             addresses: CIDR address(es) assigned to the tunnel (e.g. '10.0.0.1/24').
             port: Listening UDP port (default 51820; stored as 'listenport').
             privatekey: Base64 private key; generated if omitted. If only
@@ -269,30 +209,18 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         elif _public_from_private(privatekey) != publickey:
             raise ValueError("privatekey and publickey do not match")
         tunnel: dict = {
-            "name": name,
-            "descr": descr,
-            "listenport": port,
-            "addresses": addresses,
-            "mtu": mtu,
+            "addresses": _address_rows(addresses),
+            "listenport": str(port),
+            "mtu": _as_int(mtu),
             "privatekey": privatekey,
             "publickey": publickey,
-            "enabled": "yes" if enabled else "no",
+            "descr": descr or name,
+            "enabled": enabled,
+            # Apply immediately so the tunnel is usable right away.
+            "apply": True,
         }
-
-        def mutate(data: dict) -> None:
-            _ensure_wireguard(data)
-            tunnels = data["installedpackages"]["wireguard"]["tunnels"]["item"]
-            for existing in tunnels:
-                if existing.get("name") == name:
-                    raise ValueError(f"WireGuard tunnel '{name}' already exists")
-            tunnels.append(tunnel)
-
-        ctx.safety.rmw_config(
-            ctx.client,
-            mutate,
-            verify=lambda data: any(t.get("name") == name for t in _tunnels(data)),
-        )
-        return tunnel if generated else _without_secrets(tunnel)
+        created = ctx.client.post("/vpn/wireguard/tunnel", json=tunnel)
+        return created if generated else _without_secrets(created)
 
     @mcp.tool()
     @mutating(ctx, "update_wireguard_tunnel")
@@ -304,32 +232,32 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             fields: Tunnel fields to update (addresses, port, mtu,
                 privatekey, publickey, descr, enabled, ...). 'port' is
                 stored as 'listenport'; 'enabled' accepts a bool or
-                'yes'/'no'.
+                'yes'/'no'; 'mtu' accepts an int or numeric string;
+                'addresses' accepts a comma-separated CIDR string.
         """
-        updates = _map_fields(fields or {}, _TUNNEL_FIELDS)
+        updates = dict(fields or {})
+        if "port" in updates:
+            updates["listenport"] = updates.pop("port")
         if "enabled" in updates:
-            enabled = updates["enabled"]
-            updates["enabled"] = "yes" if enabled in (True, "yes", "true") else "no"
-
-        def mutate(data: dict) -> None:
-            _ensure_wireguard(data)
-            for tunnel in _tunnels(data):
-                if tunnel.get("name") == name:
-                    tunnel.update(updates)
-                    return
-            raise ValueError(f"WireGuard tunnel '{name}' not found")
-
-        def verify(data: dict) -> bool:
-            # Verify the specific updated values landed, not just that the
-            # tunnel still exists — a silently dropped config write (stale
-            # /tmp/.api.write_config.lock) would otherwise pass.
-            for tunnel in _tunnels(data):
-                if tunnel.get("name") == name:
-                    return all(tunnel.get(k) == v for k, v in updates.items())
-            return False
-
-        ctx.safety.rmw_config(ctx.client, mutate, verify=verify)
-        return _without_secrets({"name": name, **updates})
+            updates["enabled"] = _as_bool(updates["enabled"])
+        if "mtu" in updates:
+            updates["mtu"] = _as_int(updates["mtu"])
+        if "addresses" in updates and isinstance(updates["addresses"], str):
+            updates["addresses"] = _address_rows(updates["addresses"])
+        if "listenport" in updates:
+            updates["listenport"] = str(updates["listenport"])
+        # v2 targets tunnels by numeric config id; accept either the id or
+        # the pfSense-assigned name (tun_wgN) by resolving name → id.
+        tid: Any = name
+        if not str(name).isdigit():
+            for t in _tunnels(ctx):
+                if t.get("name") == name:
+                    tid = t.get("id", name)
+                    break
+        updates["id"] = tid
+        updates["apply"] = True
+        updated = ctx.client.patch("/vpn/wireguard/tunnel", json=updates)
+        return _without_secrets(updated)
 
     @mcp.tool()
     @mutating(ctx, "delete_wireguard_tunnel")
@@ -337,48 +265,40 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Delete a WireGuard tunnel and its peers. Requires confirm=True."""
         ctx.safety.require_confirm(confirm, f"delete WireGuard tunnel {name}")
         backup = ctx.safety.backup_config(ctx.client)
+        # v2 blocks deleting a tunnel that still has peers (foreign-key
+        # check), so remove the tunnel's peers first.
+        # Resolve name (tun_wgN) → numeric config id for the DELETE body.
+        tid: Any = name
+        tname = name
+        for t in _tunnels(ctx):
+            if t.get("name") == name or str(t.get("id")) == str(name):
+                tid = t.get("id", name)
+                tname = t.get("name", name)
+                break
         removed = {"peers": 0}
-
-        def mutate(data: dict) -> None:
-            _ensure_wireguard(data)
-            tunnels = _tunnels(data)
-            remaining = [t for t in tunnels if t.get("name") != name]
-            if len(remaining) == len(tunnels):
-                raise ValueError(f"WireGuard tunnel '{name}' not found")
-            data["installedpackages"]["wireguard"]["tunnels"]["item"] = remaining
-            peers = _peers(data)
-            removed["peers"] = sum(1 for p in peers if p.get("tun") == name)
-            data["installedpackages"]["wireguard"]["peers"]["item"] = [
-                p for p in peers if p.get("tun") != name
-            ]
-
-        ctx.safety.rmw_config(
-            ctx.client,
-            mutate,
-            verify=lambda data: all(
-                t.get("name") != name for t in _tunnels(data)
-            ),
-        )
-        
+        for peer in _peers(ctx):
+            if peer.get("tun") == tname:
+                # Peers are targeted by their numeric id (preferred) or
+                # public key when no id is present.
+                pid = peer.get("id", peer.get("publickey"))
+                ctx.client.delete("/vpn/wireguard/peer", params={"id": pid})
+                removed["peers"] += 1
+        ctx.client.delete("/vpn/wireguard/tunnel", params={"id": tid})
         # Return a small summary, not the full config (which contains every
         # secret on the router).
-        return {"deleted": name, "peers_removed": removed["peers"]}
+        return {"deleted": tname, "peers_removed": removed["peers"]}
 
     @mcp.tool()
     def list_wireguard_peers() -> list:
-        """List all WireGuard peers (allowedips flattened; preshared keys redacted)."""
-        return [
-            _without_secrets(_with_flattened_allowedips(p))
-            for p in _peers(_get_config(ctx))
-        ]
+        """List all WireGuard peers (preshared keys redacted)."""
+        return [_without_secrets(p) for p in _peers(ctx)]
 
     @mcp.tool()
     def get_wireguard_peer(publickey: str) -> dict:
-        """Get a single WireGuard peer by public key (allowedips flattened,
-        preshared key redacted)."""
-        for peer in _peers(_get_config(ctx)):
+        """Get a single WireGuard peer by public key (preshared key redacted)."""
+        for peer in _peers(ctx):
             if peer.get("publickey") == publickey:
-                return _without_secrets(_with_flattened_allowedips(peer))
+                return _without_secrets(peer)
         raise ValueError(f"WireGuard peer with public key '{publickey}' not found")
 
     @mcp.tool()
@@ -417,33 +337,18 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         peer: dict = {
             "tun": tunnel,
             "publickey": publickey,
-            "allowedips": {"row": _allowedips_to_rows(allowedips)},
-            "endpoint": endpoint_host,
-            "port": endpoint_port,
-            "presharedkey": presharedkey,
-            "persistentkeepalive": keepalive,
+            "allowedips": _address_rows(allowedips),
+            "endpoint": endpoint_host or None,
+            "port": endpoint_port or None,
+            "presharedkey": presharedkey or None,
+            "persistentkeepalive": _as_int(keepalive),
             "descr": descr,
-            "enabled": "yes" if enabled else "no",
+            "enabled": enabled,
+            # Apply immediately so the peer is usable right away.
+            "apply": True,
         }
-
-        def mutate(data: dict) -> None:
-            _ensure_wireguard(data)
-            peers = data["installedpackages"]["wireguard"]["peers"]["item"]
-            for existing in peers:
-                if existing.get("publickey") == publickey:
-                    raise ValueError(
-                        f"WireGuard peer with public key '{publickey}' already exists"
-                    )
-            peers.append(peer)
-
-        ctx.safety.rmw_config(
-            ctx.client,
-            mutate,
-            verify=lambda data: any(
-                p.get("publickey") == publickey for p in _peers(data)
-            ),
-        )
-        return _without_secrets(_with_flattened_allowedips(peer))
+        created = ctx.client.post("/vpn/wireguard/peer", json=peer)
+        return _without_secrets(created)
 
     @mcp.tool()
     @mutating(ctx, "update_wireguard_peer")
@@ -455,43 +360,32 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             fields: Peer fields to update (tunnel, allowedips, endpoint,
                 port, presharedkey, keepalive, descr, enabled, ...).
                 'tunnel' is stored as 'tun', 'keepalive' as
-                'persistentkeepalive'; 'allowedips' accepts a CIDR string
-                or raw allowedips.row rows.
+                'persistentkeepalive'; 'allowedips' accepts a CIDR string;
+                'endpoint' accepts 'host:port' (empty clears it, making the
+                peer dynamic).
         """
-        updates = _map_fields(fields or {}, _PEER_FIELDS)
-        if isinstance(updates.get("allowedips"), str):
-            updates["allowedips"] = {
-                "row": _allowedips_to_rows(updates["allowedips"])
-            }
+        updates = dict(fields or {})
+        if "tunnel" in updates:
+            updates["tun"] = updates.pop("tunnel")
+        if "keepalive" in updates:
+            updates["persistentkeepalive"] = _as_int(updates.pop("keepalive"))
+        if "allowedips" in updates and isinstance(updates["allowedips"], str):
+            updates["allowedips"] = _address_rows(updates["allowedips"])
         if "endpoint" in updates:
             host, ep_port = _split_endpoint(str(updates["endpoint"]))
-            updates["endpoint"] = host
+            updates["endpoint"] = host or None
             if ep_port and "port" not in updates:
                 updates["port"] = ep_port
+        if "port" in updates:
+            updates["port"] = updates["port"] or None
+        if "presharedkey" in updates:
+            updates["presharedkey"] = updates["presharedkey"] or None
         if "enabled" in updates:
-            enabled = updates["enabled"]
-            updates["enabled"] = "yes" if enabled in (True, "yes", "true") else "no"
-
-        def mutate(data: dict) -> None:
-            _ensure_wireguard(data)
-            for peer in _peers(data):
-                if peer.get("publickey") == publickey:
-                    peer.update(updates)
-                    return
-            raise ValueError(
-                f"WireGuard peer with public key '{publickey}' not found"
-            )
-
-        def verify(data: dict) -> bool:
-            # Verify the specific updated values landed (see
-            # update_wireguard_tunnel for why existence is not enough).
-            for peer in _peers(data):
-                if peer.get("publickey") == publickey:
-                    return all(peer.get(k) == v for k, v in updates.items())
-            return False
-
-        ctx.safety.rmw_config(ctx.client, mutate, verify=verify)
-        return _without_secrets({"publickey": publickey, **updates})
+            updates["enabled"] = _as_bool(updates["enabled"])
+        updates["id"] = publickey
+        updates["apply"] = True
+        updated = ctx.client.patch("/vpn/wireguard/peer", json=updates)
+        return _without_secrets(updated)
 
     @mcp.tool()
     @mutating(ctx, "delete_wireguard_peer")
@@ -499,25 +393,14 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Delete a WireGuard peer. Requires confirm=True."""
         ctx.safety.require_confirm(confirm, f"delete WireGuard peer {publickey}")
         backup = ctx.safety.backup_config(ctx.client)
-
-        def mutate(data: dict) -> None:
-            _ensure_wireguard(data)
-            peers = _peers(data)
-            remaining = [p for p in peers if p.get("publickey") != publickey]
-            if len(remaining) == len(peers):
-                raise ValueError(
-                    f"WireGuard peer with public key '{publickey}' not found"
-                )
-            data["installedpackages"]["wireguard"]["peers"]["item"] = remaining
-
-        ctx.safety.rmw_config(
-            ctx.client,
-            mutate,
-            verify=lambda data: all(
-                p.get("publickey") != publickey for p in _peers(data)
-            ),
-        )
-        
+        # Prefer the numeric config id when we can resolve the public key;
+        # fall back to the public key string for older package versions.
+        pid: Any = publickey
+        for peer in _peers(ctx):
+            if peer.get("publickey") == publickey:
+                pid = peer.get("id", publickey)
+                break
+        ctx.client.delete("/vpn/wireguard/peer", params={"id": pid})
         # Return a small summary, not the full config (which contains every
         # secret on the router).
         return {"deleted": publickey}

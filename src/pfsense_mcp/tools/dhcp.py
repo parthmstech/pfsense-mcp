@@ -10,10 +10,19 @@ from ..safety import ToolContext, mutating
 
 
 def register(mcp: MCPServer, ctx: ToolContext) -> None:
+    def _dhcpd_service_id() -> int:
+        """Find the numeric id of the dhcpd service in /status/services."""
+        for entry in ctx.client.get_all("/status/services"):
+            if entry.get("name") == "dhcpd":
+                return entry["id"]
+        raise ValueError(
+            "DHCP server service 'dhcpd' not found in /status/services"
+        )
+
     @mcp.tool()
     def list_dhcp_leases() -> list:
         """List all current DHCP leases."""
-        return ctx.client.get_all("/services/dhcpd/lease/")
+        return ctx.client.get_all("/status/dhcp_server/leases")
 
     @mcp.tool()
     def list_dhcp_reservations(interface: str = "lan") -> list:
@@ -21,11 +30,10 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
 
         Args:
             interface: Interface to list reservations for (lan/optN).
-                v1 requires this parameter.
+                v2 returns mappings for all interfaces; the parameter is
+                accepted for signature compatibility.
         """
-        return ctx.client.get_all(
-            "/services/dhcpd/static_mapping/", params={"interface": interface}
-        )
+        return ctx.client.get_all("/services/dhcp_server/static_mappings")
 
     @mcp.tool()
     @mutating(ctx, "create_dhcp_reservation")
@@ -40,13 +48,14 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
 
         Args:
             interface: Interface the reservation applies to (lan/optN).
+                Sent as ``parent_id``.
             mac: Client MAC address (e.g. 'aa:bb:cc:dd:ee:ff').
             ip_address: IP to reserve for this MAC.
             hostname: Optional hostname for the client.
             description: Human-readable description.
         """
         payload: dict = {
-            "interface": interface,
+            "parent_id": interface,
             "mac": mac,
             "ipaddr": ip_address,
         }
@@ -54,7 +63,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             payload["hostname"] = hostname
         if description:
             payload["descr"] = description
-        return ctx.client.post("/services/dhcpd/static_mapping/", json=payload)
+        return ctx.client.post("/services/dhcp_server/static_mapping", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_dhcp_reservation")
@@ -68,15 +77,16 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             interface: Interface the reservation is on (lan/optN).
                 v1 requires this parameter.
 
-        v1 targets the reservation via ``id`` and ``interface`` query params.
+        v2 targets the reservation via the ``parent_id`` and ``id`` query
+        params.
         """
         ctx.safety.require_confirm(confirm, f"delete DHCP reservation {reservation_id}")
         backup = ctx.safety.backup_config(ctx.client)
         result = ctx.client.delete(
-            "/services/dhcpd/static_mapping/",
-            params={"id": reservation_id, "interface": interface},
+            "/services/dhcp_server/static_mapping",
+            params={"parent_id": interface, "id": reservation_id},
         )
-        
+
         return result
 
     # -- server settings ---------------------------------------------------
@@ -87,8 +97,10 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
 
         Args:
             interface: Interface to read settings for (lan/optN).
+
+        v2 targets the interface via the ``id`` query param.
         """
-        return ctx.client.get("/services/dhcpd/", params={"interface": interface})
+        return ctx.client.get("/services/dhcp_server", params={"id": interface})
 
     @mcp.tool()
     @mutating(ctx, "update_dhcpd_settings")
@@ -99,6 +111,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
 
         Args:
             interface: Interface the settings apply to (lan/optN).
+                Sent as ``id``.
             fields: Settings to change. Known fields: enable (bool),
                 range_from (str), range_to (str), gateway (str),
                 dnsserver (array), domain (str), domainsearchlist (array),
@@ -106,9 +119,9 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 (bool), mac_allow (array), mac_deny (array), ignorebootp
                 (bool), staticarp (bool), numberoptions (object).
         """
-        payload: dict = {"interface": interface}
+        payload: dict = {"id": interface}
         payload.update(fields or {})
-        return ctx.client.put("/services/dhcpd/", json=payload)
+        return ctx.client.patch("/services/dhcp_server", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "add_dhcpd_option")
@@ -119,16 +132,16 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
 
         Args:
             interface: Interface to set the option on (lan/optN).
-            option: DHCP option number (1-254). Sent as ``number`` — the
-                v1 key.
+                Sent as ``parent_id``.
+            option: DHCP option number (1-254). Sent as ``number``.
             value: Option value (type depends on ``type``).
             type: Option type: text, string, boolean, unsigned/signed
                 integer 8/16/32, or ip-address. Defaults to 'text'.
         """
         return ctx.client.post(
-            "/services/dhcpd/options/",
+            "/services/dhcp_server/custom_option",
             json={
-                "interface": interface,
+                "parent_id": interface,
                 "number": option,
                 "type": type,
                 "value": value,
@@ -141,9 +154,14 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Start the DHCP Server (dhcpd) service on an interface.
 
         Args:
-            interface: Interface to start DHCP on (lan/optN).
+            interface: Interface to start DHCP on (lan/optN). v2 acts on
+                the dhcpd service as a whole; the parameter is accepted
+                for signature compatibility.
         """
-        return ctx.client.post("/services/dhcpd/start/", json={"interface": interface})
+        return ctx.client.post(
+            "/status/service",
+            json={"id": _dhcpd_service_id(), "action": "start"},
+        )
 
     @mcp.tool()
     @mutating(ctx, "stop_dhcpd")
@@ -151,11 +169,16 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Stop the DHCP Server (dhcpd) service on an interface. Requires confirm=True.
 
         Args:
-            interface: Interface to stop DHCP on (lan/optN).
+            interface: Interface to stop DHCP on (lan/optN). v2 acts on
+                the dhcpd service as a whole; the parameter is accepted
+                for signature compatibility.
             confirm: Must be True to proceed.
         """
         ctx.safety.require_confirm(confirm, f"stop dhcpd on {interface}")
-        return ctx.client.post("/services/dhcpd/stop/", json={"interface": interface})
+        return ctx.client.post(
+            "/status/service",
+            json={"id": _dhcpd_service_id(), "action": "stop"},
+        )
 
     @mcp.tool()
     @mutating(ctx, "restart_dhcpd")
@@ -163,8 +186,13 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Restart the DHCP Server (dhcpd) service on an interface. Requires confirm=True.
 
         Args:
-            interface: Interface to restart DHCP on (lan/optN).
+            interface: Interface to restart DHCP on (lan/optN). v2 acts on
+                the dhcpd service as a whole; the parameter is accepted
+                for signature compatibility.
             confirm: Must be True to proceed.
         """
         ctx.safety.require_confirm(confirm, f"restart dhcpd on {interface}")
-        return ctx.client.post("/services/dhcpd/restart/", json={"interface": interface})
+        return ctx.client.post(
+            "/status/service",
+            json={"id": _dhcpd_service_id(), "action": "restart"},
+        )

@@ -19,46 +19,49 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_interfaces() -> list:
         """List all pfSense interfaces with their configuration."""
-        data = ctx.client.get("/interface/")
-        return [{"name": name, **info} for name, info in data.items()]
+        data = ctx.client.get("/interfaces")
+        return [{"name": item["id"], **item} for item in data]
 
     @mcp.tool()
     def get_interface(interface: str) -> dict:
         """Get configuration for a single interface (e.g. 'wan', 'lan', 'opt1')."""
-        data = ctx.client.get("/interface/")
-        if interface not in data:
-            raise ValueError(
-                f"Interface '{interface}' not found. Known interfaces: "
-                f"{', '.join(data.keys())}"
-            )
-        return data[interface]
+        data = ctx.client.get("/interfaces")
+        for item in data:
+            if item.get("id") == interface:
+                return item
+        raise ValueError(
+            f"Interface '{interface}' not found. Known interfaces: "
+            f"{', '.join(item.get('id', '') for item in data)}"
+        )
 
     @mcp.tool()
     def get_interface_statistics(interface: str) -> dict:
         """Get traffic statistics for an interface (bytes in/out, packets, errors)."""
-        data = ctx.client.get("/status/interface/")
-        if interface not in data:
-            raise ValueError(
-                f"Interface '{interface}' not found. Known interfaces: "
-                f"{', '.join(data.keys())}"
-            )
-        return data[interface]
+        data = ctx.client.get("/status/interfaces")
+        for item in data:
+            if item.get("name") == interface:
+                return item
+        raise ValueError(
+            f"Interface '{interface}' not found. Known interfaces: "
+            f"{', '.join(item.get('name', '') for item in data)}"
+        )
 
     @mcp.tool()
     def get_interface_status(interface: str) -> dict:
         """Get the current operational status of an interface (up/down, IP, MAC)."""
-        data = ctx.client.get("/status/interface/")
-        if interface not in data:
-            raise ValueError(
-                f"Interface '{interface}' not found. Known interfaces: "
-                f"{', '.join(data.keys())}"
-            )
-        return data[interface]
+        data = ctx.client.get("/status/interfaces")
+        for item in data:
+            if item.get("name") == interface:
+                return item
+        raise ValueError(
+            f"Interface '{interface}' not found. Known interfaces: "
+            f"{', '.join(item.get('name', '') for item in data)}"
+        )
 
     @mcp.tool()
     def list_available_interfaces() -> list:
         """List all physical interfaces available for assignment."""
-        return ctx.client.get_all("/interface/available/")
+        return ctx.client.get_all("/interface/available_interfaces")
 
     @mcp.tool()
     @mutating(ctx, "create_interface")
@@ -67,12 +70,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
 
         Args:
             if_name: Real interface ID to configure (e.g. 'igb1', 'em0').
-            fields: Additional interface fields from the v1 contract
-                (enable, type, ipaddr, subnet, gateway, descr, mtu,
+            fields: Additional interface fields from the v2 contract
+                (enable, typev4, ipaddr, subnet, gateway, descr, mtu,
                 spoofmac, blockpriv, ...).
         """
         payload: dict = {"if": if_name, **(fields or {})}
-        # The v1 API requires a descriptive name on creation.
+        # The v2 API requires a descriptive name on creation.
         payload.setdefault("descr", if_name)
         return ctx.client.post("/interface", json=payload)
 
@@ -84,14 +87,13 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         Args:
             if_name: Interface ID to update (pfSense ID, descriptive name,
                 or physical ID).
-            fields: Interface fields to change (enable, type, ipaddr,
+            fields: Interface fields to change (enable, typev4, ipaddr,
                 subnet, gateway, descr, ...).
 
-        v1 targets the interface via an ``id`` field in the request body
-        (query params are ignored when the body is JSON).
+        v2 targets the interface via an ``id`` field in the request body.
         """
         payload: dict = {"id": if_name, **(fields or {})}
-        return ctx.client.put("/interface/", json=payload)
+        return ctx.client.patch("/interface", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_interface")
@@ -102,13 +104,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             if_name: Interface ID to delete (pfSense ID, descriptive name,
                 or physical ID).
 
-        v1 targets the interface via an ``if`` query parameter — DELETE
-        /interface/ has no ``id`` param.
+        v2 targets the interface via an ``id`` query parameter.
         """
         ctx.safety.require_confirm(confirm, f"delete interface {if_name}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/interface/", params={"if": if_name})
-        
+        result = ctx.client.delete("/interface", params={"id": if_name})
+
         return result
 
     @mcp.tool()
@@ -122,7 +123,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_vlans() -> list:
         """List all configured VLANs."""
-        return ctx.client.get_all("/interface/vlan/")
+        return ctx.client.get_all("/interface/vlans")
 
     @mcp.tool()
     @mutating(ctx, "create_vlan")
@@ -146,10 +147,10 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             vlan_id: VLAN config index (from list_vlans) to update.
             fields: VLAN fields to change (if, tag, pcp, descr).
 
-        v1 targets the VLAN via an ``id`` field in the request body.
+        v2 targets the VLAN via an ``id`` field in the request body.
         """
         payload: dict = {"id": vlan_id, **(fields or {})}
-        return ctx.client.put("/interface/vlan/", json=payload)
+        return ctx.client.patch("/interface/vlan", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_vlan")
@@ -159,12 +160,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         Args:
             vlan_id: VLAN config index (from list_vlans) to delete.
 
-        v1 targets the VLAN via an ``id`` query parameter.
+        v2 targets the VLAN via an ``id`` query parameter.
         """
         ctx.safety.require_confirm(confirm, f"delete vlan {vlan_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/interface/vlan/", params={"id": vlan_id})
-        
+        result = ctx.client.delete("/interface/vlan", params={"id": vlan_id})
+
         return result
 
     # -- bridges ----------------------------------------------------------
@@ -172,7 +173,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_bridges() -> list:
         """List all configured interface bridges."""
-        return ctx.client.get_all("/interface/bridge/")
+        return ctx.client.get_all("/interface/bridges")
 
     @mcp.tool()
     @mutating(ctx, "create_bridge")
@@ -180,7 +181,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Create an interface bridge.
 
         Args:
-            if_name: Descriptive name for the new bridge. The v1 API
+            if_name: Descriptive name for the new bridge. The v2 API
                 auto-assigns the bridge interface ID (bridge0, bridge1,
                 ...), so this is stored as the bridge description.
             members: Interface members to bridge (physical IDs, pfSense
@@ -200,10 +201,10 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             bridge_id: Bridge ID to update (bridgeif value, e.g. 'bridge0').
             fields: Bridge fields to change (members, descr).
 
-        v1 targets the bridge via an ``id`` field in the request body.
+        v2 targets the bridge via an ``id`` field in the request body.
         """
         payload: dict = {"id": bridge_id, **(fields or {})}
-        return ctx.client.put("/interface/bridge/", json=payload)
+        return ctx.client.patch("/interface/bridge", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_bridge")
@@ -214,12 +215,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             bridge_id: Bridge ID to delete (bridgeif value, e.g. 'bridge0').
                 Bridges cannot be deleted while in use.
 
-        v1 targets the bridge via an ``id`` query parameter.
+        v2 targets the bridge via an ``id`` query parameter.
         """
         ctx.safety.require_confirm(confirm, f"delete bridge {bridge_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/interface/bridge/", params={"id": bridge_id})
-        
+        result = ctx.client.delete("/interface/bridge", params={"id": bridge_id})
+
         return result
 
     # -- interface groups --------------------------------------------------
@@ -227,7 +228,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_interface_groups() -> list:
         """List all configured interface groups."""
-        return ctx.client.get_all("/interface/group/")
+        return ctx.client.get_all("/interface/groups")
 
     @mcp.tool()
     @mutating(ctx, "create_interface_group")
@@ -252,10 +253,10 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             group_id: Group ID (name) of the interface group to update.
             fields: Group fields to change (members, descr).
 
-        v1 targets the group via an ``id`` field in the request body.
+        v2 targets the group via an ``id`` field in the request body.
         """
         payload: dict = {"id": group_id, **(fields or {})}
-        return ctx.client.put("/interface/group/", json=payload)
+        return ctx.client.patch("/interface/group", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_interface_group")
@@ -265,10 +266,10 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         Args:
             group_id: Group ID (name) of the group to delete.
 
-        v1 targets the group via an ``id`` query parameter.
+        v2 targets the group via an ``id`` query parameter.
         """
         ctx.safety.require_confirm(confirm, f"delete interface group {group_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/interface/group/", params={"id": group_id})
-        
+        result = ctx.client.delete("/interface/group", params={"id": group_id})
+
         return result
