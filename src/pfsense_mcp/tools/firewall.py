@@ -2,37 +2,60 @@
 
 from __future__ import annotations
 
+import re
+
 from mcp.server import MCPServer
 
 from ..safety import ToolContext, mutating
 
 
+def _natural_key(value: str) -> list:
+    """Split a string into (int, str) chunks for natural (alphanumeric) sorting."""
+    return [
+        int(part) if part.isdigit() else part.lower()
+        for part in re.split(r"(\d+)", value)
+    ]
+
+
+def _numeric_key(value) -> float:
+    """Numeric sort key; non-numeric values sort as 0."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _split_subnet(subnet: str) -> tuple[str, int]:
+    """Split an 'IP/CIDR' value into the address and subnet bits for v2."""
+    if "/" in subnet:
+        addr, bits = subnet.rsplit("/", 1)
+        return addr, int(bits)
+    return subnet, 128 if ":" in subnet else 32
+
+
 def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_firewall_rules(interface: str | None = None) -> list:
-        """List firewall rules, optionally filtered by interface (wan/lan/optN)."""
-        params = {"interface": interface} if interface else None
-        return ctx.client.get_all("/firewall/rule", params=params)
+        """List firewall rules, optionally filtered by interface (wan/lan/optN).
+
+        v2 list endpoints do not filter by query params — the full
+        collection is fetched and filtered here.
+        """
+        rules = ctx.client.get_all("/firewall/rules")
+        if interface:
+            rules = [
+                r for r in rules if interface in (r.get("interface") or [])
+            ]
+        return rules
 
     @mcp.tool()
     def get_firewall_rule(rule_id: str) -> dict:
-        """Get a single firewall rule by its tracker ID.
+        """Get a single firewall rule by its ID.
 
-        v1 has no path-based lookup — GET filters the collection by the
-        ``tracker`` field (``?tracker=``).
+        v2 targets the rule via the ``id`` query parameter — the rule's
+        config index (the ``tracker`` field is read-only in v2).
         """
-        results = ctx.client.get("/firewall/rule/", params={"tracker": rule_id})
-        if not results:
-            raise ValueError(f"Firewall rule '{rule_id}' not found")
-        if len(results) > 1:
-            # Tracker collisions can occur after a config restore; acting on
-            # the wrong rule silently is worse than refusing.
-            raise ValueError(
-                f"Firewall rule tracker '{rule_id}' is ambiguous: "
-                f"{len(results)} rules match. List rules and target by a "
-                "unique tracker."
-            )
-        return results[0]
+        return ctx.client.get("/firewall/rule", params={"id": rule_id})
 
     @mcp.tool()
     @mutating(ctx, "create_firewall_rule")
@@ -59,26 +82,23 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             description: Human-readable description.
             log: Whether to log matches.
             ipprotocol: inet, inet6, or inet46.
-            srcport: Source port, range, alias, or 'any'.
-            dstport: Destination port, range, alias, or 'any'.
+            srcport: Source port, range, alias, or 'any' (sent as null).
+            dstport: Destination port, range, alias, or 'any' (sent as null).
         """
         payload: dict = {
             "type": action,
             "interface": [interface],
             "ipprotocol": ipprotocol,
-            "protocol": protocol or "any",
-            "src": source or "any",
-            "dst": destination or "any",
-            "srcport": srcport,
-            "dstport": dstport,
+            "protocol": protocol or None,
+            "source": source or "any",
+            "destination": destination or "any",
+            "source_port": srcport if srcport and srcport != "any" else None,
+            "destination_port": dstport if dstport and dstport != "any" else None,
             "log": log,
         }
         if description:
             payload["descr"] = description
-        result = ctx.client.post("/firewall/rule", json=payload)
-        if isinstance(result, dict) and "tracker" in result:
-            result.setdefault("id", result["tracker"])
-        return result
+        return ctx.client.post("/firewall/rule", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "update_firewall_rule")
@@ -96,51 +116,48 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Update an existing firewall rule. Only provided fields are changed.
 
         Args:
-            rule_id: Tracker ID of the rule to update.
+            rule_id: ID of the rule to update (its config index).
             action: pass, block, or reject.
             protocol: tcp, udp, icmp, or None for any.
             source: source address/alias.
             destination: destination address/alias.
             description: Human-readable description.
             log: Whether to log matches.
-            srcport: Source port, range, alias, or 'any'. Required by the
-                API when the rule's protocol is tcp/udp (error return 4047
-                if missing) — set it when switching a rule to tcp/udp.
-            dstport: Destination port, range, alias, or 'any'.
+            srcport: Source port, range, alias, or 'any' (sent as null).
+            dstport: Destination port, range, alias, or 'any' (sent as null).
 
-        v1 targets the rule via a ``tracker`` field in the request body
-        (query params are ignored when the body is JSON).
+        v2 targets the rule via an ``id`` field in the request body.
         """
-        payload: dict = {"tracker": rule_id}
+        payload: dict = {"id": rule_id}
         if action is not None:
             payload["type"] = action
         if protocol is not None:
             payload["protocol"] = protocol
         if source is not None:
-            payload["src"] = source
+            payload["source"] = source
         if destination is not None:
-            payload["dst"] = destination
+            payload["destination"] = destination
         if description is not None:
             payload["descr"] = description
         if log is not None:
             payload["log"] = log
         if srcport is not None:
-            payload["srcport"] = srcport
+            payload["source_port"] = srcport if srcport != "any" else None
         if dstport is not None:
-            payload["dstport"] = dstport
-        return ctx.client.put("/firewall/rule/", json=payload)
+            payload["destination_port"] = dstport if dstport != "any" else None
+        return ctx.client.patch("/firewall/rule", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_firewall_rule")
     def delete_firewall_rule(rule_id: str, confirm: bool = False) -> dict:
         """Delete a firewall rule. Requires confirm=True.
 
-        v1 targets the rule via a ``tracker`` query parameter.
+        v2 targets the rule via an ``id`` query parameter.
         """
         ctx.safety.require_confirm(confirm, f"delete firewall rule {rule_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/firewall/rule/", params={"tracker": rule_id})
-        
+        result = ctx.client.delete("/firewall/rule", params={"id": rule_id})
+
         return result
 
     @mcp.tool()
@@ -154,14 +171,13 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     def flush_firewall_rules(confirm: bool = False) -> dict:
         """Delete all firewall rules. Requires confirm=True.
 
-        v1 exposes the flush as ``DELETE /firewall/rule/flush/`` (the PUT
-        variant replaces the ruleset with a provided array — a bulk
-        operation intentionally not exposed as a tool).
+        v2 flushes the ruleset via the plural DELETE with ``all=true``
+        (the plural DELETE without ``all`` requires query params).
         """
         ctx.safety.require_confirm(confirm, "flush all firewall rules")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/firewall/rule/flush/")
-        
+        result = ctx.client.delete("/firewall/rules", params={"all": "true"})
+
         return result
 
     @mcp.tool()
@@ -173,9 +189,24 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             field: Firewall rule field to sort by (e.g. 'tracker', 'descr').
             option: ascend, descend, natural, numeric, or string.
             dry_run: If true, report the sort without writing it to config.
+
+        v2 has no sort endpoint — the rules are fetched, sorted here, and
+        the full ordered array PUT back to the plural endpoint.
         """
-        payload = {"field": field, "option": option, "dry_run": dry_run}
-        return ctx.client.put("/firewall/rule/sort/", json=payload)
+        rules = ctx.client.get_all("/firewall/rules")
+        if option == "ascend":
+            ordered = sorted(rules, key=lambda r: r.get(field) or "")
+        elif option == "descend":
+            ordered = sorted(rules, key=lambda r: r.get(field) or "", reverse=True)
+        elif option == "numeric":
+            ordered = sorted(rules, key=lambda r: _numeric_key(r.get(field)))
+        elif option == "string":
+            ordered = sorted(rules, key=lambda r: str(r.get(field) or ""))
+        else:  # natural
+            ordered = sorted(rules, key=lambda r: _natural_key(str(r.get(field) or "")))
+        if dry_run:
+            return {"dry_run": True, "sorted_rules": ordered}
+        return ctx.client.put("/firewall/rules", json=ordered)
 
     @mcp.tool()
     def get_firewall_states() -> list:
@@ -200,13 +231,14 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             destination: Destination address of the states to kill (used
                 when reset=False).
 
-        v1 kills states via query params; ``reset=true`` clears the whole
-        table (the API requires ``source`` otherwise).
+        v2 resets the whole table via ``all=true`` on the plural DELETE;
+        specific states are killed by filtering on the state's source and
+        destination fields.
         """
         ctx.safety.require_confirm(confirm, "delete firewall states")
         backup = ctx.safety.backup_config(ctx.client)
         if reset:
-            params = {"reset": "true"}
+            params = {"all": "true"}
         else:
             if not source:
                 raise ValueError(
@@ -216,14 +248,14 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             params = {"source": source}
             if destination:
                 params["destination"] = destination
-        result = ctx.client.delete("/firewall/states/", params=params)
-        
+        result = ctx.client.delete("/firewall/states", params=params)
+
         return result
 
     @mcp.tool()
     def get_firewall_states_size() -> dict:
         """Get the maximum number of firewall state entries."""
-        return ctx.client.get("/firewall/states/size/")
+        return ctx.client.get("/firewall/states/size")
 
     @mcp.tool()
     @mutating(ctx, "update_firewall_states_size")
@@ -231,15 +263,16 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Update the maximum number of firewall state entries.
 
         Args:
-            maximumstates: Maximum state entries (numeric string, min 10,
-                or 'auto').
+            maximumstates: Maximum state entries (integer, min 10).
         """
-        return ctx.client.put("/firewall/states/size/", json={"maximumstates": maximumstates})
+        return ctx.client.patch(
+            "/firewall/states/size", json={"maximumstates": int(maximumstates)}
+        )
 
     @mcp.tool()
     def list_schedules() -> list:
         """List all firewall schedules."""
-        return ctx.client.get_all("/firewall/schedule")
+        return ctx.client.get_all("/firewall/schedules")
 
     @mcp.tool()
     @mutating(ctx, "create_schedule")
@@ -260,7 +293,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         payload: dict = {"name": name, "timerange": timerange}
         if description:
             payload["descr"] = description
-        return ctx.client.post("/firewall/schedule/", json=payload)
+        return ctx.client.post("/firewall/schedule", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "update_schedule")
@@ -272,29 +305,30 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Update an existing firewall schedule. Only provided fields change.
 
         Args:
-            name: Name of the schedule to update (v1 targets schedules by
-                name, not id).
+            name: Name of the schedule to update (a schedule's name
+                serves as its id in v2).
             description: New description.
             timerange: New list of time range objects.
         """
-        payload: dict = {"name": name}
+        payload: dict = {"id": name}
         if description is not None:
             payload["descr"] = description
         if timerange is not None:
             payload["timerange"] = timerange
-        return ctx.client.put("/firewall/schedule/", json=payload)
+        return ctx.client.patch("/firewall/schedule", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_schedule")
     def delete_schedule(name: str, confirm: bool = False) -> dict:
         """Delete a firewall schedule. Requires confirm=True.
 
-        v1 targets the schedule via a ``name`` query parameter.
+        v2 targets the schedule via an ``id`` query parameter (the
+        schedule's name serves as its id).
         """
         ctx.safety.require_confirm(confirm, f"delete schedule {name}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/firewall/schedule/", params={"name": name})
-        
+        result = ctx.client.delete("/firewall/schedule", params={"id": name})
+
         return result
 
     @mcp.tool()
@@ -310,23 +344,36 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Add a time range to a firewall schedule.
 
         Args:
-            name: Name of the schedule to add the range to.
+            name: Name of the schedule to add the range to (the API's
+                ``parent_id``).
             hour: Hour range, two 24-hour times (e.g. '08:00-17:00').
-            day: Comma-separated days the range is active.
-            month: Comma-separated months the range is active.
+            day: Comma-separated days of the month the range is active
+                (required by the v2 API unless ``position`` is set).
+            month: Comma-separated months the range is active (required
+                by the v2 API unless ``position`` is set).
             position: Comma-separated week days (1=Monday ... 7=Sunday).
             rangedescr: Description for this time range.
+
+        v2 requires ``month`` and ``day`` (or ``position``) and takes
+        them as integer arrays; the schedule is targeted by its name as
+        ``parent_id``.
         """
-        payload: dict = {"name": name, "hour": hour}
-        if day is not None:
-            payload["day"] = day
-        if month is not None:
-            payload["month"] = month
+        payload: dict = {"parent_id": name, "hour": hour}
         if position is not None:
-            payload["position"] = position
+            payload["position"] = [
+                int(p.strip()) for p in position.split(",") if p.strip()
+            ]
+        else:
+            if not day or not month:
+                raise ValueError(
+                    "add_schedule_time_range requires 'day' and 'month' "
+                    "(or 'position') in the v2 API"
+                )
+            payload["day"] = [int(d.strip()) for d in day.split(",") if d.strip()]
+            payload["month"] = [int(m.strip()) for m in month.split(",") if m.strip()]
         if rangedescr is not None:
             payload["rangedescr"] = rangedescr
-        return ctx.client.post("/firewall/schedule/time_range/", json=payload)
+        return ctx.client.post("/firewall/schedule/time_range", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_schedule_time_range")
@@ -334,23 +381,24 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Delete a time range from a firewall schedule. Requires confirm=True.
 
         Args:
-            name: Name of the schedule to remove the range from.
+            name: Name of the schedule to remove the range from (the
+                API's ``parent_id``).
             time_range_id: Config array index of the time range to delete.
 
-        v1 targets the range via ``name`` and ``id`` query parameters.
+        v2 targets the range via ``parent_id`` and ``id`` query parameters.
         """
         ctx.safety.require_confirm(confirm, f"delete time range {time_range_id} from schedule {name}")
         backup = ctx.safety.backup_config(ctx.client)
         result = ctx.client.delete(
-            "/firewall/schedule/time_range/", params={"name": name, "id": time_range_id}
+            "/firewall/schedule/time_range", params={"parent_id": name, "id": time_range_id}
         )
-        
+
         return result
 
     @mcp.tool()
     def list_virtual_ips() -> list:
         """List all virtual IPs."""
-        return ctx.client.get_all("/firewall/virtual_ip")
+        return ctx.client.get_all("/firewall/virtual_ips")
 
     @mcp.tool()
     @mutating(ctx, "create_virtual_ip")
@@ -370,15 +418,25 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         Args:
             mode: ipalias, carp, proxyarp, or other.
             interface: Interface to assign the virtual IP to.
-            subnet: IP or CIDR of the virtual IP.
+            subnet: IP or CIDR of the virtual IP (a CIDR is split into
+                the address and ``subnet_bits`` for the v2 API).
             vhid: VHID for CARP mode (auto-detected if omitted).
             advskew: Advertisement skew for CARP mode.
             advbase: Advertisement base for CARP mode.
             password: CARP password (required for carp mode).
             description: Human-readable description.
             noexpand: Disable IP expansion (proxyarp mode).
+
+        v2 requires the subnet address and its bits separately and
+        applies virtual IP changes via a dedicated apply endpoint.
         """
-        payload: dict = {"mode": mode, "interface": interface, "subnet": subnet}
+        addr, bits = _split_subnet(subnet)
+        payload: dict = {
+            "mode": mode,
+            "interface": interface,
+            "subnet": addr,
+            "subnet_bits": bits,
+        }
         if vhid is not None:
             payload["vhid"] = vhid
         if advskew is not None:
@@ -391,7 +449,9 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             payload["descr"] = description
         if noexpand is not None:
             payload["noexpand"] = noexpand
-        return ctx.client.post("/firewall/virtual_ip/", json=payload)
+        result = ctx.client.post("/firewall/virtual_ip", json=payload)
+        ctx.client.post("/firewall/virtual_ip/apply")
+        return result
 
     @mcp.tool()
     @mutating(ctx, "update_virtual_ip")
@@ -413,7 +473,8 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             vip_id: ID of the virtual IP to update.
             mode: ipalias, carp, proxyarp, or other.
             interface: Interface to assign the virtual IP to.
-            subnet: IP or CIDR of the virtual IP.
+            subnet: IP or CIDR of the virtual IP (a CIDR is split into
+                the address and ``subnet_bits`` for the v2 API).
             vhid: VHID for CARP mode.
             advskew: Advertisement skew for CARP mode.
             advbase: Advertisement base for CARP mode.
@@ -421,7 +482,8 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             description: Human-readable description.
             noexpand: Disable IP expansion (proxyarp mode).
 
-        v1 targets the item via an ``id`` field in the request body.
+        v2 targets the item via an ``id`` field in the request body and
+        applies virtual IP changes via a dedicated apply endpoint.
         """
         payload: dict = {"id": vip_id}
         if mode is not None:
@@ -429,7 +491,9 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         if interface is not None:
             payload["interface"] = interface
         if subnet is not None:
-            payload["subnet"] = subnet
+            addr, bits = _split_subnet(subnet)
+            payload["subnet"] = addr
+            payload["subnet_bits"] = bits
         if vhid is not None:
             payload["vhid"] = vhid
         if advskew is not None:
@@ -442,17 +506,22 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             payload["descr"] = description
         if noexpand is not None:
             payload["noexpand"] = noexpand
-        return ctx.client.put("/firewall/virtual_ip/", json=payload)
+        result = ctx.client.patch("/firewall/virtual_ip", json=payload)
+        ctx.client.post("/firewall/virtual_ip/apply")
+        return result
 
     @mcp.tool()
     @mutating(ctx, "delete_virtual_ip")
     def delete_virtual_ip(vip_id: str, confirm: bool = False) -> dict:
         """Delete a virtual IP. Requires confirm=True.
 
-        v1 targets the item via an ``id`` query parameter.
+        v2 targets the item via an ``id`` query parameter and applies
+        the deletion immediately via the ``apply`` parameter.
         """
         ctx.safety.require_confirm(confirm, f"delete virtual IP {vip_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/firewall/virtual_ip/", params={"id": vip_id})
-        
+        result = ctx.client.delete(
+            "/firewall/virtual_ip", params={"id": vip_id, "apply": "true"}
+        )
+
         return result

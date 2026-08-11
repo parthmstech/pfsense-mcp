@@ -15,7 +15,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def get_carp_status() -> dict:
         """Get the current CARP status."""
-        return ctx.client.get("/status/carp/")
+        return ctx.client.get("/status/carp")
 
     @mcp.tool()
     @mutating(ctx, "update_carp_status")
@@ -26,27 +26,32 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             fields: Contract fields, e.g. enable (bool) and
                 maintenance_mode (bool).
         """
-        return ctx.client.put("/status/carp/", json=fields or {})
+        # The v2 PATCH contract requires both ``enable`` and
+        # ``maintenance_mode``, so merge the provided fields over the
+        # current status.
+        payload = fields or {}
+        current = ctx.client.get("/status/carp")
+        return ctx.client.patch("/status/carp", json={**current, **payload})
 
     @mcp.tool()
     def get_config_history() -> list:
         """Get the configuration history log."""
-        return ctx.client.get_all("/status/log/config_history/")
+        return ctx.client.get_all("/diagnostics/config_history/revisions")
 
     @mcp.tool()
     def get_dhcp_log() -> list:
         """Get the DHCP log."""
-        return ctx.client.get_all("/status/log/dhcp/")
+        return ctx.client.get_all("/status/logs/dhcp")
 
     @mcp.tool()
     def get_firewall_log() -> list:
         """Get the firewall log."""
-        return ctx.client.get_all("/status/log/firewall/")
+        return ctx.client.get_all("/status/logs/firewall")
 
     @mcp.tool()
     def get_system_log() -> list:
         """Get the system log."""
-        return ctx.client.get_all("/status/log/system/")
+        return ctx.client.get_all("/status/logs/system")
 
     @mcp.tool()
     @mutating(ctx, "update_log_settings")
@@ -54,11 +59,11 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Update log settings.
 
         Args:
-            fields: Contract fields, e.g. reverse (bool), nentries (int),
-                logfilesize (int), rotatecount (int), logcompressiontype
-                ('bzip2', 'gzip', 'xz', 'zstd' or 'none'), rawfilter (bool),
-                disablelocallogging (bool), logconfigchanges (bool),
-                filterdescriptions (0-2), enable (bool), remoteserver,
-                sourceip, ...
+            fields: Contract fields, e.g. reverseorder (bool), nentries
+                (int), logfilesize (int), rotatecount (int),
+                logcompressiontype ('bzip2', 'gzip', 'xz', 'zstd' or 'none'),
+                rawfilter (bool), disablelocallogging (bool),
+                logconfigchanges (bool), filterdescriptions (0-2),
+                enableremotelogging (bool), remoteserver, sourceip, ...
         """
-        return ctx.client.put("/status/log/settings/", json=fields or {})
+        return ctx.client.patch("/status/logs/settings", json=fields or {})

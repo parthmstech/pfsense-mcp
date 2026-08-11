@@ -10,20 +10,17 @@ from ..safety import ToolContext, mutating
 def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_aliases() -> list:
-        """List all firewall aliases (host, network, port, URL tables)."""
-        return ctx.client.get_all("/firewall/alias")
+        """List all firewall aliases (host, network, port)."""
+        return ctx.client.get_all("/firewall/aliases")
 
     @mcp.tool()
     def get_alias(alias_id: str) -> dict:
         """Get a single alias by name or ID.
 
-        v1 has no path-based lookup — GET filters the collection by the
-        ``name`` field (``?name=``).
+        v2 targets the alias via the ``id`` query parameter — an
+        alias's id is its name.
         """
-        results = ctx.client.get("/firewall/alias/", params={"name": alias_id})
-        if not results:
-            raise ValueError(f"Alias '{alias_id}' not found")
-        return results[0]
+        return ctx.client.get("/firewall/alias", params={"id": alias_id})
 
     @mcp.tool()
     @mutating(ctx, "create_alias")
@@ -37,7 +34,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
 
         Args:
             name: Alias name (uppercase letters, digits, underscore).
-            type: host, network, port, or url.
+            type: host, network, or port.
             address: Comma-separated addresses/ports (e.g. '192.168.1.10,192.168.1.11').
             description: Human-readable description.
         """
@@ -64,33 +61,32 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             address: New comma-separated addresses/ports.
             description: New description.
 
-        v1 targets the item via an ``id`` field in the request body (query
-        params are ignored when the body is JSON).
+        v2 targets the item via an ``id`` field in the request body.
         """
         payload: dict = {"id": alias_id}
         if address is not None:
             payload["address"] = [a.strip() for a in address.split(",") if a.strip()]
         if description is not None:
             payload["descr"] = description
-        return ctx.client.put("/firewall/alias/", json=payload)
+        return ctx.client.patch("/firewall/alias", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_alias")
     def delete_alias(alias_id: str, confirm: bool = False) -> dict:
         """Delete an alias. Requires confirm=True.
 
-        v1 targets the item via an ``id`` query parameter.
+        v2 targets the item via an ``id`` query parameter.
         """
         ctx.safety.require_confirm(confirm, f"delete alias {alias_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/firewall/alias/", params={"id": alias_id})
-        
+        result = ctx.client.delete("/firewall/alias", params={"id": alias_id})
+
         return result
 
     @mcp.tool()
     def get_alias_advanced() -> dict:
         """Get the advanced alias settings."""
-        return ctx.client.get("/firewall/alias/advanced/")
+        return ctx.client.get("/firewall/advanced_settings")
 
     @mcp.tool()
     @mutating(ctx, "update_alias_advanced")
@@ -111,7 +107,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             payload["aliasesresolveinterval"] = aliasesresolveinterval
         if checkaliasesurlcert is not None:
             payload["checkaliasesurlcert"] = checkaliasesurlcert
-        return ctx.client.put("/firewall/alias/advanced/", json=payload)
+        return ctx.client.patch("/firewall/advanced_settings", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "add_alias_entry")
@@ -119,18 +115,26 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Add address entries to an existing alias.
 
         Args:
-            alias: Name of the alias to add entries to (the API's ``name``
-                field).
+            alias: Name of the alias to add entries to (the API's ``id``
+                field — an alias's id is its name).
             address: Comma-separated addresses/ports to add.
             detail: Comma-separated descriptions, parallel to address.
+
+        v2 has no alias-entry sub-endpoint — the alias is fetched, its
+        ``address`` list extended, and the full object PATCHed back.
         """
-        payload: dict = {
-            "name": alias,
-            "address": [a.strip() for a in address.split(",") if a.strip()],
-        }
-        if detail:
-            payload["detail"] = [d.strip() for d in detail.split(",") if d.strip()]
-        return ctx.client.post("/firewall/alias/entry/", json=payload)
+        current = ctx.client.get("/firewall/alias", params={"id": alias})
+        new_addresses = [a.strip() for a in address.split(",") if a.strip()]
+        new_details = [d.strip() for d in detail.split(",") if d.strip()] if detail else []
+        addresses = list(current.get("address") or [])
+        details = list(current.get("detail") or [])
+        addresses.extend(new_addresses)
+        if new_details:
+            details.extend(new_details)
+        payload: dict = {"id": alias, "address": addresses}
+        if details:
+            payload["detail"] = details
+        return ctx.client.patch("/firewall/alias", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_alias_entry")
@@ -139,15 +143,27 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
 
         Args:
             alias: Name of the alias to remove the entry from (the API's
-                ``name`` query parameter).
+                ``id`` field — an alias's id is its name).
             address: Address value to remove from the alias.
 
-        v1 targets the entry via ``name`` and ``address`` query parameters.
+        v2 has no alias-entry sub-endpoint — the alias is fetched, the
+        matching entry removed from its ``address`` list, and the full
+        object PATCHed back.
         """
         ctx.safety.require_confirm(confirm, f"delete alias entry {address} from {alias}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete(
-            "/firewall/alias/entry/", params={"name": alias, "address": address}
-        )
-        
+        current = ctx.client.get("/firewall/alias", params={"id": alias})
+        addresses = list(current.get("address") or [])
+        details = list(current.get("detail") or [])
+        if address not in addresses:
+            raise ValueError(f"Alias entry '{address}' not found in alias '{alias}'")
+        idx = addresses.index(address)
+        addresses.pop(idx)
+        if idx < len(details):
+            details.pop(idx)
+        payload: dict = {"id": alias, "address": addresses}
+        if details:
+            payload["detail"] = details
+        result = ctx.client.patch("/firewall/alias", json=payload)
+
         return result

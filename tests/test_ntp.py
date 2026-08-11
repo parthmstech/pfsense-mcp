@@ -45,6 +45,19 @@ def make_ntp_server(handler, **cfg_kwargs):
     return server
 
 
+# v2 dropped the full-config backup endpoint; backups now read the config via
+# the command_prompt endpoint and expect {"output": "<xml>"}.
+BACKUP_PATH = "/api/v2/diagnostics/command_prompt"
+
+
+def backup_response(request):
+    """Mock the config backup call (POST /api/v2/diagnostics/command_prompt)."""
+    assert request.method == "POST"
+    assert request.url.path == BACKUP_PATH
+    assert json.loads(request.content) == {"command": "cat /cf/conf/config.xml"}
+    return ok({"output": "<xml>"})
+
+
 def test_get_ntp_settings_returns_data():
     def handler(request):
         return ok({"enable": True, "interface": ["lan"]})
@@ -59,6 +72,8 @@ def test_update_ntp_settings_passes_fields():
     seen = {}
 
     def handler(request):
+        seen["method"] = request.method
+        seen["path"] = request.url.path
         seen["body"] = json.loads(request.content)
         return ok({"updated": True})
 
@@ -68,12 +83,15 @@ def test_update_ntp_settings_passes_fields():
         "update_ntp_settings",
         {"fields": {"enable": True, "orphan": 12, "interface": ["lan", "wan"]}},
     )
+    # v2 uses PATCH (was PUT)
+    assert seen["method"] == "PATCH"
+    assert seen["path"] == "/api/v2/services/ntp/settings"
     assert seen["body"] == {"enable": True, "orphan": 12, "interface": ["lan", "wan"]}
 
 
 def test_list_time_servers_returns_list():
     def handler(request):
-        return ok([{"timeserver": "pool.ntp.org", "prefer": True}])
+        return ok([{"id": 1, "timeserver": "pool.ntp.org", "type": "pool", "prefer": True}])
 
     server = make_ntp_server(handler)
     result = call(server, "list_time_servers")
@@ -85,16 +103,21 @@ def test_add_time_server_sends_timeserver():
     seen = {}
 
     def handler(request):
+        seen["method"] = request.method
+        seen["path"] = request.url.path
         seen["body"] = json.loads(request.content)
-        return ok({"created": True})
+        return ok({"id": 2})
 
     server = make_ntp_server(handler)
     call(
         server,
         "add_time_server",
-        {"server": "time.google.com", "fields": {"prefer": True}},
+        {"server": "time.google.com", "fields": {"prefer": True, "type": "server"}},
     )
-    assert seen["body"] == {"timeserver": "time.google.com", "prefer": True}
+    assert seen["method"] == "POST"
+    assert seen["path"] == "/api/v2/services/ntp/time_server"
+    # v2 uses `type` ('server'/'pool'/'peer') instead of v1's `ispool`
+    assert seen["body"] == {"timeserver": "time.google.com", "prefer": True, "type": "server"}
 
 
 def test_delete_time_server_requires_confirm():
@@ -111,8 +134,10 @@ def test_delete_time_server_with_confirm():
 
     def handler(request):
         calls.append((request.method, request.url.path, dict(request.url.params)))
-        if request.url.path == "/api/v1/system/config/":
-            return ok({"config": "backup"})
+        if request.url.path == BACKUP_PATH:
+            return backup_response(request)
+        if request.url.path == "/api/v2/services/ntp/time_servers":
+            return ok([{"id": 1, "timeserver": "pool.ntp.org", "type": "pool"}])
         return ok({"deleted": True})
 
     server = make_ntp_server(handler)
@@ -120,25 +145,30 @@ def test_delete_time_server_with_confirm():
         server, "delete_time_server", {"server": "pool.ntp.org", "confirm": True}
     )
     assert not result.is_error
-    assert (
-        "DELETE",
-        "/api/v1/services/ntpd/time_server/",
-        {"timeserver": "pool.ntp.org"},
-    ) in calls
-    assert ("GET", "/api/v1/system/config/", {}) in calls
+    # v2 resolves the entry's integer id from the list by matching
+    # `timeserver`, then targets DELETE with ?id=
+    assert ("GET", "/api/v2/services/ntp/time_servers", {}) in calls
+    assert ("DELETE", "/api/v2/services/ntp/time_server", {"id": "1"}) in calls
+    assert ("POST", BACKUP_PATH, {}) in calls
 
 
 def test_ntpd_service_control():
     calls = []
 
     def handler(request):
-        calls.append((request.method, request.url.path))
+        body = json.loads(request.content) if request.method == "POST" else None
+        calls.append((request.method, request.url.path, body))
+        if request.url.path == "/api/v2/status/services":
+            return ok([{"id": 7, "name": "ntpd"}])
         return ok({"status": "ok"})
 
     server = make_ntp_server(handler)
     call(server, "start_ntpd")
     call(server, "stop_ntpd", {"confirm": True})
     call(server, "restart_ntpd", {"confirm": True})
-    assert ("POST", "/api/v1/services/ntpd/start/") in calls
-    assert ("POST", "/api/v1/services/ntpd/stop/") in calls
-    assert ("POST", "/api/v1/services/ntpd/restart/") in calls
+    # v2 finds the ntpd service id via /status/services, then POSTs
+    # /status/service with {"id": <numeric id>, "action": ...}
+    assert ("GET", "/api/v2/status/services", None) in calls
+    assert ("POST", "/api/v2/status/service", {"id": 7, "action": "start"}) in calls
+    assert ("POST", "/api/v2/status/service", {"id": 7, "action": "stop"}) in calls
+    assert ("POST", "/api/v2/status/service", {"id": 7, "action": "restart"}) in calls

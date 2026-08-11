@@ -1,10 +1,9 @@
-"""HTTP client for the pfSense REST API v1 (pfSense-pkg-API 1.9.0).
+"""HTTP client for the pfSense REST API v2 (pfSense-pkg-RESTAPI 2.10).
 
-The v1 package (the last release supporting pfSense CE 2.7.x) serves only
-``/api/v1/``. Auth is the v1 token scheme: an ``Authorization`` header of
-``<client_id_hex> <client_secret>`` (space-separated, no ``Bearer``), where
-``client_id_hex`` is the hex encoding of the username (``admin`` →
-``61646d696e``).
+The v2 package (pfSense 2.8+/24.x) serves ``/api/v2/``. Auth is the v2
+API-key scheme: an ``X-API-Key`` header containing a single opaque key
+string (created in System → REST API → Keys). Basic auth is supported as a
+fallback.
 """
 
 from __future__ import annotations
@@ -20,7 +19,7 @@ from .config import Config
 
 logger = logging.getLogger(__name__)
 
-API_PREFIX = "/api/v1"
+API_PREFIX = "/api/v2"
 
 # Retry policy: transient failures (connection errors, 5xx) are retried with
 # exponential backoff. Non-GET requests are only retried on connection errors
@@ -40,19 +39,18 @@ class PfSenseError(Exception):
 
 
 class PfSenseClient:
-    """Thin wrapper around the pfSense REST API v1.
+    """Thin wrapper around the pfSense REST API v2.
 
-    Handles authentication (v1 token header or basic auth), TLS
-    verification, pagination, and error normalization. v1 paths require a
-    trailing slash — ``_path()`` appends one when missing.
+    Handles authentication (X-API-Key header or basic auth), TLS
+    verification, and error normalization. v2 paths need no trailing slash.
     """
 
     def __init__(self, config: Config, transport: httpx.BaseTransport | None = None):
         self.config = config
         self._headers: dict[str, str] = {}
         if config.api_key:
-            # v1 token auth: "Authorization: <client_id_hex> <client_secret>"
-            self._headers["Authorization"] = config.api_key
+            # v2 API-key auth: "X-API-Key: <key>" (single opaque string)
+            self._headers["X-API-Key"] = config.api_key
         elif config.username and config.password:
             token = base64.b64encode(
                 f"{config.username}:{config.password}".encode()
@@ -80,13 +78,6 @@ class PfSenseClient:
             transport=transport,
         )
 
-    @staticmethod
-    def _path(path: str) -> str:
-        """Ensure the v1 trailing-slash convention."""
-        if not path.endswith("/"):
-            path += "/"
-        return path
-
     def close(self) -> None:
         self._client.close()
 
@@ -99,11 +90,10 @@ class PfSenseClient:
     # -- low-level request -------------------------------------------------
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
-        url = self._path(path)
         last_exc: Exception | None = None
         for attempt in range(MAX_RETRIES + 1):
             try:
-                resp = self._client.request(method, url, **kwargs)
+                resp = self._client.request(method, path, **kwargs)
             except httpx.TransportError as exc:
                 last_exc = exc
                 if attempt >= MAX_RETRIES:
@@ -118,7 +108,7 @@ class PfSenseClient:
                 delay = RETRY_BACKOFF[min(attempt, len(RETRY_BACKOFF) - 1)]
                 logger.warning(
                     "Request %s %s failed (attempt %d): %s — retrying in %.1fs",
-                    method, url, attempt + 1, exc, delay,
+                    method, path, attempt + 1, exc, delay,
                 )
                 time.sleep(delay)
                 continue
@@ -127,7 +117,7 @@ class PfSenseClient:
             delay = RETRY_BACKOFF[min(attempt, len(RETRY_BACKOFF) - 1)]
             logger.warning(
                 "Request %s %s returned %d (attempt %d) — retrying in %.1fs",
-                method, url, resp.status_code, attempt + 1, delay,
+                method, path, resp.status_code, attempt + 1, delay,
             )
             time.sleep(delay)
         # Only reachable via the TransportError break above.
@@ -173,18 +163,63 @@ class PfSenseClient:
     def put(self, path: str, json: dict[str, Any] | None = None) -> Any:
         return self._request("PUT", path, json=json)
 
-    def delete(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        return self._request("DELETE", path, params=params)
+    def patch(self, path: str, json: dict[str, Any] | None = None) -> Any:
+        return self._request("PATCH", path, json=json)
+
+    def delete(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        json: dict[str, Any] | None = None,
+    ) -> Any:
+        """DELETE a resource.
+
+        pfSense REST API v2 targets single-object DELETEs with an ``id`` in
+        the JSON body. Putting ``id`` only in the query string triggers
+        ``MODEL_ID_REQUIRED_FOR_REFRESH`` on several endpoints (aliases,
+        firewall rules, …). Mass-delete filters (``all``, parent selectors,
+        etc.) stay as query params.
+        """
+        params = dict(params or {})
+        body = dict(json or {})
+
+        def _coerce_id(raw: Any) -> Any:
+            # Numeric config indexes must be real ints. Non-digit strings
+            # (tunnel names, package names, public keys, …) stay strings.
+            if isinstance(raw, bool):
+                return raw
+            if isinstance(raw, int):
+                return raw
+            if isinstance(raw, str) and raw.isdigit():
+                return int(raw)
+            return raw
+
+        # Single-object targeting fields must be in the JSON body.
+        # Query-string-only ``id`` triggers MODEL_ID_REQUIRED_FOR_REFRESH on
+        # several endpoints; nested models also need ``parent_id`` in the
+        # body (MODEL_PARENT_ID_REQUIRED_FOR_REFRESH). We still leave the
+        # original query params in place — harmless, and keeps call sites
+        # that only pass params working without a dual-channel rewrite.
+        for key in ("id", "parent_id"):
+            if key in params and key not in body:
+                body[key] = _coerce_id(params[key])
+        return self._request(
+            "DELETE",
+            path,
+            params=params or None,
+            json=body or None,
+        )
 
     # -- pagination --------------------------------------------------------
 
     def get_all(self, path: str, params: dict[str, Any] | None = None) -> list[Any]:
         """Fetch a list endpoint.
 
-        The v1 API does not support limit/offset pagination — passing
-        ``limit`` makes endpoints like ``/firewall/rule/`` return an empty
-        list. v1 returns the full collection in one response, so we just
-        normalize the shape (list, or a dict with a ``data`` key).
+        v2 list endpoints return the full collection in one response by
+        default (``limit=0`` means no limit), so a single call suffices; we
+        just normalize the shape (list, or a dict with a ``data`` key).
+        Callers that need bounded fetches can pass ``limit``/``offset``
+        query params themselves.
         """
         page = self.get(path, params=params)
         if isinstance(page, list):

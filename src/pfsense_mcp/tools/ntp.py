@@ -10,10 +10,17 @@ from ..safety import ToolContext, mutating
 
 
 def register(mcp: MCPServer, ctx: ToolContext) -> None:
+    def _ntpd_service_id() -> int:
+        """Resolve the numeric service id of the ntpd service."""
+        for entry in ctx.client.get_all("/status/services"):
+            if entry.get("name") == "ntpd":
+                return entry["id"]
+        raise ValueError("NTP service 'ntpd' not found in /status/services")
+
     @mcp.tool()
     def get_ntp_settings() -> dict:
         """Get the NTP (ntpd) service configuration."""
-        return ctx.client.get("/services/ntpd/")
+        return ctx.client.get("/services/ntp/settings")
 
     @mcp.tool()
     @mutating(ctx, "update_ntp_settings")
@@ -27,12 +34,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 logpeer/logsys/clockstats/peerstats/loopstats (bool),
                 statsgraph (bool), leapsec (str).
         """
-        return ctx.client.put("/services/ntpd/", json=fields or {})
+        return ctx.client.patch("/services/ntp/settings", json=fields or {})
 
     @mcp.tool()
     def list_time_servers() -> list:
         """List the NTP time servers."""
-        return ctx.client.get_all("/services/ntpd/time_server/")
+        return ctx.client.get_all("/services/ntp/time_servers")
 
     @mcp.tool()
     @mutating(ctx, "add_time_server")
@@ -47,7 +54,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         payload: dict = {"timeserver": server}
         payload.update(fields or {})
-        return ctx.client.post("/services/ntpd/time_server/", json=payload)
+        return ctx.client.post("/services/ntp/time_server", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_time_server")
@@ -63,28 +70,29 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"delete NTP time server {server}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete(
-            "/services/ntpd/time_server/", params={"timeserver": server}
-        )
-        
-        return result
+        for entry in ctx.client.get_all("/services/ntp/time_servers"):
+            if entry.get("timeserver") == server:
+                return ctx.client.delete(
+                    "/services/ntp/time_server", params={"id": entry["id"]}
+                )
+        raise ValueError(f"NTP time server '{server}' not found")
 
     @mcp.tool()
     @mutating(ctx, "start_ntpd")
     def start_ntpd() -> dict:
         """Start the NTP (ntpd) service."""
-        return ctx.client.post("/services/ntpd/start/")
+        return ctx.client.post("/status/service", json={"id": _ntpd_service_id(), "action": "start"})
 
     @mcp.tool()
     @mutating(ctx, "stop_ntpd")
     def stop_ntpd(confirm: bool = False) -> dict:
         """Stop the NTP (ntpd) service. Requires confirm=True."""
         ctx.safety.require_confirm(confirm, "stop ntpd")
-        return ctx.client.post("/services/ntpd/stop/")
+        return ctx.client.post("/status/service", json={"id": _ntpd_service_id(), "action": "stop"})
 
     @mcp.tool()
     @mutating(ctx, "restart_ntpd")
     def restart_ntpd(confirm: bool = False) -> dict:
         """Restart the NTP (ntpd) service. Requires confirm=True."""
         ctx.safety.require_confirm(confirm, "restart ntpd")
-        return ctx.client.post("/services/ntpd/restart/")
+        return ctx.client.post("/status/service", json={"id": _ntpd_service_id(), "action": "restart"})

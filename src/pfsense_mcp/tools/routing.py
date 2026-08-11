@@ -15,17 +15,17 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_gateways() -> list:
         """List all configured gateways."""
-        return ctx.client.get_all("/routing/gateway/")
+        return ctx.client.get_all("/routing/gateways")
 
     @mcp.tool()
     def get_gateway_status() -> list:
         """Get the current status of all gateways (up/down, latency, loss)."""
-        return ctx.client.get_all("/status/gateway/")
+        return ctx.client.get_all("/status/gateways")
 
     @mcp.tool()
     def list_routes() -> list:
         """List the configured static routes (not the live routing table)."""
-        return ctx.client.get_all("/routing/static_route/")
+        return ctx.client.get_all("/routing/static_routes")
 
     @mcp.tool()
     @mutating(ctx, "create_gateway")
@@ -63,10 +63,10 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             fields: Gateway fields to change (interface, gateway, ipprotocol,
                 descr, monitor, weight, ...).
 
-        v1 targets the gateway via an ``id`` field in the request body.
+        v2 targets the gateway via an ``id`` field in the request body.
         """
         payload: dict = {"id": gateway_id, **(fields or {})}
-        return ctx.client.put("/routing/gateway/", json=payload)
+        return ctx.client.patch("/routing/gateway", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_gateway")
@@ -76,12 +76,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         Args:
             gateway_id: Gateway ID or name to delete.
 
-        v1 targets the gateway via an ``id`` query parameter.
+        v2 targets the gateway via an ``id`` query parameter.
         """
         ctx.safety.require_confirm(confirm, f"delete gateway {gateway_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/routing/gateway/", params={"id": gateway_id})
-        
+        result = ctx.client.delete("/routing/gateway", params={"id": gateway_id})
+
         return result
 
     @mcp.tool()
@@ -92,11 +92,13 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         Args:
             gateway: Name of an existing IPv4 gateway, or 'automatic'.
 
-        The v1 API stores the default gateway in the ``defaultgw4`` field of
-        ``/routing/gateway/default/`` (there is no bare ``gateway`` field);
+        The v2 API stores the default gateway in the ``defaultgw4`` field of
+        ``/routing/gateway/default`` (there is no bare ``gateway`` field);
         ``defaultgw6`` on the same endpoint sets the IPv6 default.
         """
-        return ctx.client.put("/routing/gateway/default/", json={"defaultgw4": gateway})
+        return ctx.client.patch(
+            "/routing/gateway/default", json={"defaultgw4": gateway}
+        )
 
     @mcp.tool()
     def get_gateway_detail(gateway: str) -> dict:
@@ -105,10 +107,9 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         Args:
             gateway: Gateway name (e.g. 'WANGW').
 
-        v1 filters the gateway detail collection via a ``gateway`` query
-        parameter.
+        v2 targets the gateway via the ``id`` query parameter.
         """
-        return ctx.client.get("/routing/gateway/detail/", params={"gateway": gateway})
+        return ctx.client.get("/routing/gateway", params={"id": gateway})
 
     # -- static routes ------------------------------------------------------
 
@@ -135,10 +136,10 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             fields: Route fields to change (network, gateway, descr,
                 disabled).
 
-        v1 targets the route via an ``id`` field in the request body.
+        v2 targets the route via an ``id`` field in the request body.
         """
         payload: dict = {"id": route_id, **(fields or {})}
-        return ctx.client.put("/routing/static_route/", json=payload)
+        return ctx.client.patch("/routing/static_route", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_static_route")
@@ -148,12 +149,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         Args:
             route_id: Config index (from list_routes) of the route to delete.
 
-        v1 targets the route via an ``id`` query parameter.
+        v2 targets the route via an ``id`` query parameter.
         """
         ctx.safety.require_confirm(confirm, f"delete static route {route_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/routing/static_route/", params={"id": route_id})
-        
+        result = ctx.client.delete("/routing/static_route", params={"id": route_id})
+
         return result
 
     @mcp.tool()

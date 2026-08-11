@@ -62,12 +62,22 @@ def test_list_firewall_rules_interface_filter():
     seen = {}
 
     def handler(request):
-        seen["params"] = dict(request.url.params)
-        return ok([])
+        seen["path"] = request.url.path
+        return ok(
+            [
+                {"id": "1", "action": "pass", "interface": ["wan"]},
+                {"id": "2", "action": "pass", "interface": ["lan"]},
+            ]
+        )
 
     server = make_server(handler)
-    call(server, "list_firewall_rules", {"interface": "wan"})
-    assert seen["params"].get("interface") == "wan"
+    result = call(server, "list_firewall_rules", {"interface": "wan"})
+    assert not result.is_error
+    # v2 list endpoints accept no query filters — the tool fetches the full
+    # list and filters locally
+    assert seen["path"] == "/api/v2/firewall/rules"
+    assert "wan" in text(result)
+    assert "lan" not in text(result)
 
 
 # -- confirm gates ---------------------------------------------------------
@@ -86,17 +96,30 @@ def test_delete_rule_with_confirm_calls_api():
     calls = []
 
     def handler(request):
-        calls.append((request.method, request.url.path, dict(request.url.params)))
-        if request.url.path == "/api/v1/system/config/":
-            return ok({"config": "backup"})
+        calls.append(
+            (
+                request.method,
+                request.url.path,
+                dict(request.url.params),
+                json.loads(request.content) if request.content else None,
+            )
+        )
+        if request.url.path == "/api/v2/diagnostics/command_prompt":
+            return ok({"output": "<config xml>"})
         return ok({"deleted": True})
 
     server = make_server(handler)
     result = call(server, "delete_firewall_rule", {"rule_id": "1", "confirm": True})
     assert not result.is_error
-    # v1 targets the rule via a tracker query param, not a path segment
-    assert ("DELETE", "/api/v1/firewall/rule/", {"tracker": "1"}) in calls
-    assert ("GET", "/api/v1/system/config/", {}) in calls
+    # v2 targets the rule via an id query param; the config backup reads the
+    # config file through the command_prompt endpoint (/system/config/ is gone)
+    assert ("DELETE", "/api/v2/firewall/rule", {"id": "1"}, {"id": 1}) in calls
+    assert (
+        "POST",
+        "/api/v2/diagnostics/command_prompt",
+        {},
+        {"command": "cat /cf/conf/config.xml"},
+    ) in calls
 
 
 def test_reboot_requires_confirm():
@@ -140,10 +163,10 @@ def test_read_only_removes_write_tools():
 
 def test_mutation_is_audited(tmp_path):
     audit_file = tmp_path / "audit.log"
+    calls = []
 
     def handler(request):
-        if request.url.path == "/api/v1/system/config/":
-            return ok({"config": "backup"})
+        calls.append((request.method, request.url.path))
         return ok({"created": True})
 
     server = make_server(handler, audit_log=str(audit_file))
@@ -155,6 +178,9 @@ def test_mutation_is_audited(tmp_path):
     assert entry["tool"] == "create_alias"
     assert entry["ok"] is True
     assert entry["args"]["name"] == "TEST"
+    # v2 create_alias POSTs the alias to the native endpoint (no
+    # /system/config/ read-modify-write anymore)
+    assert ("POST", "/api/v2/firewall/alias") in calls
 
 
 def test_audit_redacts_secrets(tmp_path):
@@ -171,107 +197,191 @@ def test_audit_redacts_secrets(tmp_path):
     assert entry["tool"] == "create_dhcp_reservation"
 
 
-# -- wireguard (via /system/config/ read-modify-write) ----------------------
+# -- wireguard (native v2 endpoints) -----------------------------------------
 
 
-def make_wg_config():
-    """A config with one tunnel + one peer in the pfSense 2.7 schema
-    (installedpackages/wireguard, lists keyed 'item')."""
+def make_wg_state():
+    """State for the native v2 WireGuard endpoints: one tunnel + one peer.
+
+    v2 tunnel/peer objects use the REST API field names (listenport,
+    persistentkeepalive, allowedips as a list of CIDR strings) rather than
+    the old package-schema rows in /system/config/.
+    """
     return {
-        "installedpackages": {
-            "wireguard": {
-                "tunnels": {
-                    "item": [
-                        {
-                            "name": "wg0",
-                            "descr": "",
-                            "listenport": "51820",
-                            "addresses": "10.0.0.1/24",
-                            "mtu": "",
-                            "privatekey": "priv0",
-                            "publickey": "pub0",
-                            "enabled": "yes",
-                        }
-                    ]
-                },
-                "peers": {
-                    "item": [
-                        {
-                            "tun": "wg0",
-                            "publickey": "peerpub0",
-                            "allowedips": {
-                                "row": [{"address": "10.0.0.2", "mask": "32"}]
-                            },
-                            "endpoint": "203.0.113.5",
-                            "port": "51820",
-                            "presharedkey": "",
-                            "persistentkeepalive": "",
-                            "descr": "laptop",
-                            "enabled": "yes",
-                        }
-                    ]
-                },
+        "tunnels": [
+            {
+                "name": "tun_wg0",
+                "enabled": True,
+                "descr": "",
+                "listenport": "51820",
+                "publickey": "pub0",
+                "privatekey": "priv0",
+                "mtu": None,
+                "addresses": ["10.0.0.1/24"],
             }
-        }
+        ],
+        "peers": [
+            {
+                "tun": "tun_wg0",
+                "publickey": "peerpub0",
+                "allowedips": ["10.0.0.2/32"],
+                "endpoint": "203.0.113.5",
+                "port": "51820",
+                "presharedkey": "psk0",
+                "persistentkeepalive": None,
+                "descr": "laptop",
+                "enabled": True,
+            }
+        ],
     }
 
 
 def wg_stateful_handler(calls=None):
-    """Mock handler that persists PUT bodies into a mutable config state.
+    """Mock handler serving the native v2 WireGuard endpoints.
 
-    WireGuard tools verify writes by re-GETting /system/config/ after PUT
-    (the pfSense API can return 200 without persisting), so the mock must
-    reflect PUT bodies in subsequent GET responses. Returns (handler, state,
-    put_bodies).
+    State is ``{"tunnels": [...], "peers": [...]}``. POST appends (tunnels
+    get an auto-assigned ``tun_wgN`` name — pfSense assigns names, clients
+    can't), PATCH merges onto the item targeted by the body's ``id``,
+    DELETE removes by the ``id`` query param, and command_prompt returns a
+    config XML so backup_config works. Mirrors the v2 API behavior the
+    tools rely on.
+
+    Returns (handler, state). Calls are recorded as (method, path, params)
+    on ``handler.recorded`` and JSON bodies as (method, path, body) on
+    ``handler.bodies``.
     """
-    state = make_wg_config()
-    put_bodies = []
+    state = make_wg_state()
+    # Seed numeric ids so name→id resolution works like the real v2 API.
+    for i, t in enumerate(state["tunnels"]):
+        t.setdefault("id", i)
+    for i, p in enumerate(state["peers"]):
+        p.setdefault("id", i)
+    tunnel_seq = {"n": 1}
+    recorded = []
+    bodies = []
+
+    def _body_id(request):
+        if request.content:
+            try:
+                return json.loads(request.content).get("id")
+            except Exception:
+                return None
+        return None
 
     def handler(request):
-        nonlocal state
+        entry = (request.method, request.url.path, dict(request.url.params))
+        recorded.append(entry)
         if calls is not None:
-            calls.append((request.method, request.url.path))
-        if request.method == "GET":
-            return ok(state)
-        put_bodies.append(json.loads(request.content))
-        state = json.loads(request.content)
-        return ok({"status": "ok"})
+            calls.append(entry)
+        if request.content:
+            bodies.append(
+                (request.method, request.url.path, json.loads(request.content))
+            )
+        path = request.url.path
+        if path == "/api/v2/diagnostics/command_prompt":
+            return ok({"output": "<config xml>"})
+        if path == "/api/v2/vpn/wireguard/tunnels" and request.method == "GET":
+            return ok(state["tunnels"])
+        if path == "/api/v2/vpn/wireguard/peers" and request.method == "GET":
+            return ok(state["peers"])
+        if path == "/api/v2/vpn/wireguard/tunnel" and request.method == "POST":
+            body = json.loads(request.content)
+            tunnel = {
+                "id": tunnel_seq["n"],
+                "name": f"tun_wg{tunnel_seq['n']}",
+                "enabled": body.get("enabled", True),
+                "descr": body.get("descr", ""),
+                "listenport": body.get("listenport", "51820"),
+                "publickey": body.get("publickey"),
+                "privatekey": body.get("privatekey"),
+                "mtu": body.get("mtu"),
+                "addresses": body.get("addresses", []),
+            }
+            tunnel_seq["n"] += 1
+            state["tunnels"].append(tunnel)
+            return ok(tunnel)
+        if path == "/api/v2/vpn/wireguard/peer" and request.method == "POST":
+            peer = dict(json.loads(request.content))
+            peer.pop("apply", None)
+            peer.setdefault("id", len(state["peers"]))
+            state["peers"].append(peer)
+            return ok(peer)
+        if path == "/api/v2/vpn/wireguard/tunnel" and request.method == "PATCH":
+            body = json.loads(request.content)
+            body.pop("apply", None)
+            tid = body.pop("id")
+            tunnel = next(
+                t
+                for t in state["tunnels"]
+                if t.get("name") == tid or t.get("id") == tid or str(t.get("id")) == str(tid)
+            )
+            tunnel.update(body)
+            return ok(tunnel)
+        if path == "/api/v2/vpn/wireguard/peer" and request.method == "PATCH":
+            body = json.loads(request.content)
+            body.pop("apply", None)
+            pid = body.pop("id")
+            peer = next(
+                p
+                for p in state["peers"]
+                if p.get("publickey") == pid
+                or p.get("id") == pid
+                or str(p.get("id")) == str(pid)
+            )
+            peer.update(body)
+            return ok(peer)
+        if path == "/api/v2/vpn/wireguard/tunnel" and request.method == "DELETE":
+            tid = _body_id(request)
+            if tid is None:
+                tid = request.url.params.get("id")
+            state["tunnels"] = [
+                t
+                for t in state["tunnels"]
+                if t.get("name") != tid
+                and t.get("id") != tid
+                and str(t.get("id")) != str(tid)
+            ]
+            return ok({"deleted": True})
+        if path == "/api/v2/vpn/wireguard/peer" and request.method == "DELETE":
+            pid = _body_id(request)
+            if pid is None:
+                pid = request.url.params.get("id")
+            state["peers"] = [
+                p
+                for p in state["peers"]
+                if p.get("publickey") != pid
+                and p.get("id") != pid
+                and str(p.get("id")) != str(pid)
+            ]
+            return ok({"deleted": True})
+        raise AssertionError(f"unexpected request: {request.method} {path}")
 
-    handler.put_bodies = put_bodies
-    return handler, state, put_bodies
-
-
-def wg_tunnels(body):
-    return body["installedpackages"]["wireguard"]["tunnels"]["item"]
-
-
-def wg_peers(body):
-    return body["installedpackages"]["wireguard"]["peers"]["item"]
+    handler.recorded = recorded
+    handler.bodies = bodies
+    return handler, state
 
 
 def test_list_wireguard_tunnels():
-    def handler(request):
-        return ok(make_wg_config())
-
+    handler, _ = wg_stateful_handler()
     server = make_server(handler)
     result = call(server, "list_wireguard_tunnels")
     assert not result.is_error
-    assert "wg0" in text(result)
+    assert "tun_wg0" in text(result)
+    assert "priv0" not in text(result)  # private keys redacted
 
 
 def test_list_wireguard_peers():
-    def handler(request):
-        return ok(make_wg_config())
-
+    handler, _ = wg_stateful_handler()
     server = make_server(handler)
     result = call(server, "list_wireguard_peers")
     assert not result.is_error
     assert "laptop" in text(result)
+    assert "psk0" not in text(result)  # preshared keys redacted
 
 
-def test_create_wireguard_tunnel_mutates_and_puts_back():
+def test_create_wireguard_tunnel_posts_native_endpoint():
     calls = []
-    handler, _, put_bodies = wg_stateful_handler(calls)
+    handler, state = wg_stateful_handler(calls)
     server = make_server(handler)
     # Supplied keys must be a real pair: the tool derives the public key
     # from the private key and rejects mismatches.
@@ -287,28 +397,41 @@ def test_create_wireguard_tunnel_mutates_and_puts_back():
         },
     )
     assert not result.is_error
-    assert ("GET", "/api/v1/system/config/") in calls
-    assert ("PUT", "/api/v1/system/config/") in calls
-    names = [t["name"] for t in wg_tunnels(put_bodies[-1])]
-    assert "wg1" in names
+    assert ("POST", "/api/v2/vpn/wireguard/tunnel", {}) in calls
+    method, path, body = handler.bodies[-1]
+    assert method == "POST" and path == "/api/v2/vpn/wireguard/tunnel"
+    assert body["addresses"] == [{"address": "10.0.1.1", "mask": 24}]
+    assert body["listenport"] == "51820"
+    assert body["enabled"] is True
+    assert body["apply"] is True
+    # pfSense auto-assigns the interface name — 'name' is never sent
+    assert "name" not in body
+    assert state["tunnels"][-1]["name"] == "tun_wg1"
+    # Supplied keys are not echoed back into the transcript
+    assert priv not in text(result)
 
 
 def test_create_wireguard_tunnel_generates_keys():
-    handler, _, put_bodies = wg_stateful_handler()
+    handler, _ = wg_stateful_handler()
     server = make_server(handler)
-    result = call(server, "create_wireguard_tunnel", {"name": "wg1", "addresses": "10.0.1.1/24"})
+    result = call(
+        server, "create_wireguard_tunnel", {"name": "wg1", "addresses": "10.0.1.1/24"}
+    )
     assert not result.is_error
-    tunnel = wg_tunnels(put_bodies[-1])[-1]
+    body = handler.bodies[-1][2]
     # WireGuard keys are 32 raw bytes -> 44 base64 chars
-    assert len(tunnel["privatekey"]) == 44
-    assert len(tunnel["publickey"]) == 44
+    assert len(body["privatekey"]) == 44
+    assert len(body["publickey"]) == 44
+    # The auto-assigned name comes back from the API, and the generated
+    # private key is returned (the server generated it — you need it to
+    # configure peers).
+    assert "tun_wg1" in text(result)
+    assert body["privatekey"] in text(result)
 
 
-def test_create_wireguard_tunnel_2_7_schema():
-    """Tunnels are written to installedpackages.wireguard.tunnels.item with
-    the 2.7 package field names (listenport, enabled yes/no) — the old
-    2.5-era top-level wireguard section is dropped."""
-    handler, _, put_bodies = wg_stateful_handler()
+def test_create_wireguard_tunnel_port_maps_to_listenport():
+    """'port' is stored as v2's 'listenport'; 'enabled' is a real bool."""
+    handler, _ = wg_stateful_handler()
     server = make_server(handler)
     result = call(
         server,
@@ -316,32 +439,47 @@ def test_create_wireguard_tunnel_2_7_schema():
         {"name": "wg1", "addresses": "10.0.1.1/24", "port": "51821", "descr": "test"},
     )
     assert not result.is_error
-    body = put_bodies[-1]
-    assert "wireguard" not in body  # legacy top-level section dropped
-    tunnel = wg_tunnels(body)[-1]
-    assert tunnel["listenport"] == "51821"
-    assert tunnel["enabled"] == "yes"
-    assert tunnel["descr"] == "test"
+    body = handler.bodies[-1][2]
+    assert body["listenport"] == "51821"
+    assert "port" not in body
+    assert body["enabled"] is True
+    assert body["descr"] == "test"
 
 
 def test_update_wireguard_tunnel_fields_param():
-    # The tool verifies writes by re-GETting the config, so the mock must
-    # persist PUT bodies (wg_stateful_handler does).
-    handler, _, put_bodies = wg_stateful_handler()
+    handler, state = wg_stateful_handler()
     server = make_server(handler)
     result = call(
         server,
         "update_wireguard_tunnel",
-        {"name": "wg0", "fields": {"addresses": "10.0.1.1/24", "port": "51822"}},
+        {
+            "name": "tun_wg0",
+            "fields": {
+                "addresses": "10.0.1.1/24",
+                "port": "51822",
+                "mtu": "1400",
+                "enabled": "no",
+            },
+        },
     )
     assert not result.is_error
-    tunnels = wg_tunnels(put_bodies[-1])
-    assert tunnels[0]["addresses"] == "10.0.1.1/24"
-    assert tunnels[0]["listenport"] == "51822"  # 'port' maps to 'listenport'
+    method, path, body = handler.bodies[-1]
+    assert method == "PATCH"
+    assert path == "/api/v2/vpn/wireguard/tunnel"
+    assert body == {
+        "id": 0,  # resolved from name tun_wg0 → config index
+        "addresses": [{"address": "10.0.1.1", "mask": 24}],
+        "listenport": "51822",  # 'port' maps to 'listenport'
+        "mtu": 1400,  # numeric string coerced to int
+        "enabled": False,  # 'no' normalized to False
+        "apply": True,
+    }
+    assert state["tunnels"][0]["listenport"] == "51822"
+    assert state["tunnels"][0]["addresses"] == [{"address": "10.0.1.1", "mask": 24}]
 
 
 def test_update_wireguard_peer_fields_param():
-    handler, _, put_bodies = wg_stateful_handler()
+    handler, state = wg_stateful_handler()
     server = make_server(handler)
     result = call(
         server,
@@ -349,36 +487,57 @@ def test_update_wireguard_peer_fields_param():
         {"publickey": "peerpub0", "fields": {"allowedips": "10.0.0.9/32", "keepalive": "30"}},
     )
     assert not result.is_error
-    peers = wg_peers(put_bodies[-1])
-    assert peers[0]["allowedips"]["row"][0] == {"address": "10.0.0.9", "mask": "32"}
-    assert peers[0]["persistentkeepalive"] == "30"  # 'keepalive' maps
+    method, path, body = handler.bodies[-1]
+    assert method == "PATCH"
+    assert path == "/api/v2/vpn/wireguard/peer"
+    assert body == {
+        "id": "peerpub0",
+        "allowedips": [{"address": "10.0.0.9", "mask": 32}],
+        "persistentkeepalive": 30,  # 'keepalive' maps
+        "apply": True,
+    }
+    assert state["peers"][0]["allowedips"] == [{"address": "10.0.0.9", "mask": 32}]
+    assert state["peers"][0]["persistentkeepalive"] == 30
 
 
-def test_create_wireguard_peer_mutates_and_puts_back():
+def test_create_wireguard_peer_posts_native_endpoint():
     calls = []
-    handler, _, put_bodies = wg_stateful_handler(calls)
+    handler, state = wg_stateful_handler(calls)
     server = make_server(handler)
     result = call(
         server,
         "create_wireguard_peer",
-        {"tunnel": "wg0", "publickey": "peerpub1", "allowedips": "10.0.0.3/32"},
+        {"tunnel": "tun_wg0", "publickey": "peerpub1", "allowedips": "10.0.0.3/32"},
     )
     assert not result.is_error
-    assert ("PUT", "/api/v1/system/config/") in calls
-    keys = [p["publickey"] for p in wg_peers(put_bodies[-1])]
-    assert "peerpub1" in keys
+    assert ("POST", "/api/v2/vpn/wireguard/peer", {}) in calls
+    method, path, body = handler.bodies[-1]
+    assert method == "POST" and path == "/api/v2/vpn/wireguard/peer"
+    assert body == {
+        "tun": "tun_wg0",
+        "publickey": "peerpub1",
+        "allowedips": [{"address": "10.0.0.3", "mask": 32}],
+        "endpoint": None,
+        "port": None,
+        "presharedkey": None,
+        "persistentkeepalive": None,
+        "descr": "",
+        "enabled": True,
+        "apply": True,
+    }
+    assert any(p["publickey"] == "peerpub1" for p in state["peers"])
 
 
-def test_create_wireguard_peer_2_7_schema():
-    """Peers are written with the 2.7 package field names: 'tun', split
-    endpoint/port, persistentkeepalive, allowedips.row."""
-    handler, _, put_bodies = wg_stateful_handler()
+def test_create_wireguard_peer_endpoint_and_keepalive():
+    """'host:port' endpoints are split and 'keepalive' is stored as
+    'persistentkeepalive'."""
+    handler, _ = wg_stateful_handler()
     server = make_server(handler)
     result = call(
         server,
         "create_wireguard_peer",
         {
-            "tunnel": "wg0",
+            "tunnel": "tun_wg0",
             "publickey": "peerpub1",
             "allowedips": "10.0.0.3/32, 10.0.1.0/24",
             "endpoint": "203.0.113.9:51820",
@@ -386,16 +545,35 @@ def test_create_wireguard_peer_2_7_schema():
         },
     )
     assert not result.is_error
-    peer = wg_peers(put_bodies[-1])[-1]
-    assert peer["tun"] == "wg0"
-    assert peer["endpoint"] == "203.0.113.9"
-    assert peer["port"] == "51820"
-    assert peer["persistentkeepalive"] == "25"
-    assert peer["enabled"] == "yes"
-    assert peer["allowedips"]["row"] == [
-        {"address": "10.0.0.3", "mask": "32"},
-        {"address": "10.0.1.0", "mask": "24"},
+    body = handler.bodies[-1][2]
+    assert body["tun"] == "tun_wg0"
+    assert body["endpoint"] == "203.0.113.9"
+    assert body["port"] == "51820"
+    assert body["persistentkeepalive"] == 25
+    assert body["enabled"] is True
+    assert body["allowedips"] == [
+        {"address": "10.0.0.3", "mask": 32},
+        {"address": "10.0.1.0", "mask": 24},
     ]
+
+
+def test_create_wireguard_tunnel_keypair_mismatch_raises():
+    def handler(request):
+        raise AssertionError("API should not be called")
+
+    server = make_server(handler)
+    priv = base64.b64encode(os.urandom(32)).decode()
+    with pytest.raises(Exception, match="do not match"):
+        call(
+            server,
+            "create_wireguard_tunnel",
+            {
+                "name": "wg1",
+                "addresses": "10.0.1.1/24",
+                "privatekey": priv,
+                "publickey": "not-the-matching-key",
+            },
+        )
 
 
 def test_delete_wireguard_tunnel_requires_confirm():
@@ -404,34 +582,53 @@ def test_delete_wireguard_tunnel_requires_confirm():
 
     server = make_server(handler)
     with pytest.raises(Exception, match="confirm"):
-        call(server, "delete_wireguard_tunnel", {"name": "wg0"})
+        call(server, "delete_wireguard_tunnel", {"name": "tun_wg0"})
 
 
-def test_wireguard_write_verify_detects_silent_drop():
-    """The pfSense API can return 200 without persisting a config write
-    (silent write_config drop); the RMW verify must surface it as an error."""
-    put_seen = {"n": 0}
-
+def test_delete_wireguard_peer_requires_confirm():
     def handler(request):
-        if request.method == "PUT":
-            put_seen["n"] += 1
-            return ok({"status": "ok"})  # 200 lie: state never changes
-        return ok(make_wg_config())  # GET always returns the old config
+        raise AssertionError("API should not be called")
 
     server = make_server(handler)
-    with pytest.raises(Exception, match="did not persist"):
-        call(server, "create_wireguard_tunnel", {"name": "wg1", "addresses": "10.0.1.1/24"})
-    assert put_seen["n"] == 3  # all three attempts reached the API
+    with pytest.raises(Exception, match="confirm"):
+        call(server, "delete_wireguard_peer", {"publickey": "peerpub0"})
 
 
 def test_delete_wireguard_tunnel_removes_tunnel_and_peers():
     calls = []
-    handler, _, put_bodies = wg_stateful_handler(calls)
+    handler, state = wg_stateful_handler(calls)
     server = make_server(handler)
-    result = call(server, "delete_wireguard_tunnel", {"name": "wg0", "confirm": True})
+    result = call(server, "delete_wireguard_tunnel", {"name": "tun_wg0", "confirm": True})
     assert not result.is_error
-    assert wg_tunnels(put_bodies[-1]) == []
-    assert wg_peers(put_bodies[-1]) == []
+    # Backup, resolve tunnel name→id, list peers, delete the tunnel's peers
+    # (foreign-key check), then delete the tunnel itself.
+    assert ("POST", "/api/v2/diagnostics/command_prompt", {}) in calls
+    assert ("GET", "/api/v2/vpn/wireguard/tunnels", {}) in calls
+    assert ("GET", "/api/v2/vpn/wireguard/peers", {}) in calls
+    # Peer/tunnel DELETEs target numeric config ids (body+query dual-channel).
+    assert any(
+        c[0] == "DELETE" and c[1] == "/api/v2/vpn/wireguard/peer" for c in calls
+    )
+    assert any(
+        c[0] == "DELETE" and c[1] == "/api/v2/vpn/wireguard/tunnel" for c in calls
+    )
+    assert state["tunnels"] == []
+    assert state["peers"] == []
+    assert "tun_wg0" in text(result)
+    assert "peers_removed" in text(result)
+
+
+def test_delete_wireguard_peer_removes_peer():
+    calls = []
+    handler, state = wg_stateful_handler(calls)
+    server = make_server(handler)
+    result = call(server, "delete_wireguard_peer", {"publickey": "peerpub0", "confirm": True})
+    assert not result.is_error
+    assert ("POST", "/api/v2/diagnostics/command_prompt", {}) in calls  # backup
+    assert ("DELETE", "/api/v2/vpn/wireguard/peer", {"id": "0"}) in calls
+    assert state["peers"] == []
+    assert len(state["tunnels"]) == 1  # the tunnel survives
+    assert "peerpub0" in text(result)
 
 
 # -- diagnostics: host validation (shell injection guard) -------------------
@@ -470,13 +667,18 @@ def test_ping_accepts_valid_hosts():
     seen = {}
 
     def handler(request):
-        seen["cmd"] = json.loads(request.content)["shell_cmd"]
+        seen["path"] = request.url.path
+        seen["body"] = json.loads(request.content)
         return ok({"output": "64 bytes from 1.2.3.4"})
 
     server = make_server(handler)
     result = call(server, "ping", {"host": "1.2.3.4"})
     assert not result.is_error
-    assert seen["cmd"] == "ping -c 4 -W 2000 1.2.3.4"
+    # v2 ping is a native endpoint; the tool sends host + count as JSON
+    # (no shell command)
+    assert seen["path"] == "/api/v2/diagnostics/ping"
+    assert seen["body"] == {"host": "1.2.3.4", "count": 4}
+    assert "64 bytes from 1.2.3.4" in text(result)
     # IPv6 literals and hostnames with dots/dashes are allowed
     call(server, "ping", {"host": "2001:db8::1"})
     call(server, "ping", {"host": "my-host.example.com"})

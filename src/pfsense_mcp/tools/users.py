@@ -15,7 +15,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_users() -> list:
         """List all local users."""
-        return ctx.client.get_all("/user/")
+        return ctx.client.get_all("/users")
 
     @mcp.tool()
     @mutating(ctx, "create_user")
@@ -30,7 +30,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 ``fields`` object argument.
         """
         payload = fields or {}
-        return ctx.client.post("/user/", json={"username": username, "password": password, **payload})
+        return ctx.client.post("/user", json={"name": username, "password": password, **payload})
 
     @mcp.tool()
     @mutating(ctx, "update_user")
@@ -45,7 +45,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 ``fields`` object argument.
         """
         payload = fields or {}
-        return ctx.client.put("/user/", json={"username": user_id, **payload})
+        return ctx.client.patch("/user", json={"id": user_id, **payload})
 
     @mcp.tool()
     @mutating(ctx, "delete_user")
@@ -58,7 +58,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"delete user {user_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/user/", params={"username": user_id})
+        result = ctx.client.delete("/user", params={"id": user_id})
         
         return result
 
@@ -67,7 +67,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_groups() -> list:
         """List all user groups."""
-        return ctx.client.get_all("/user/group/")
+        return ctx.client.get_all("/user/groups")
 
     @mcp.tool()
     @mutating(ctx, "create_group")
@@ -80,7 +80,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 Pass them as a single ``fields`` object argument.
         """
         payload = fields or {}
-        return ctx.client.post("/user/group/", json={"name": name, **payload})
+        return ctx.client.post("/user/group", json={"name": name, **payload})
 
     @mcp.tool()
     @mutating(ctx, "update_group")
@@ -93,7 +93,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 Pass them as a single ``fields`` object argument.
         """
         payload = fields or {}
-        return ctx.client.put("/user/group/", json={"id": group_id, **payload})
+        return ctx.client.patch("/user/group", json={"id": group_id, **payload})
 
     @mcp.tool()
     @mutating(ctx, "delete_group")
@@ -106,7 +106,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"delete group {group_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/user/group/", params={"id": group_id})
+        result = ctx.client.delete("/user/group", params={"id": group_id})
         
         return result
 
@@ -126,7 +126,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             confirm: Must be True to proceed.
         """
         ctx.safety.require_confirm(confirm, f"add user {user_id} to group {group_id}")
-        return ctx.client.post("/user/group/member/", json={"username": user_id, "group": [group_id]})
+        group = ctx.client.get("/user/group", params={"id": group_id})
+        members = list(group.get("member") or [])
+        if user_id not in members:
+            members.append(user_id)
+        group["member"] = members
+        return ctx.client.patch("/user/group", json={"id": group_id, **group})
 
     @mcp.tool()
     @mutating(ctx, "delete_group_member")
@@ -140,9 +145,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"remove user {user_id} from group {group_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/user/group/member/", params={"username": user_id, "group": group_id})
-        
-        return result
+        group = ctx.client.get("/user/group", params={"id": group_id})
+        members = list(group.get("member") or [])
+        if user_id in members:
+            members.remove(user_id)
+        group["member"] = members
+        return ctx.client.patch("/user/group", json={"id": group_id, **group})
 
     # -- privileges ---------------------------------------------------------
 
@@ -161,7 +169,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
             confirm: Must be True to proceed.
         """
         ctx.safety.require_confirm(confirm, f"grant privilege {privilege} to user {user_id}")
-        return ctx.client.post("/user/privilege/", json={"username": user_id, "priv": [privilege]})
+        user = ctx.client.get("/user", params={"id": user_id})
+        privs = list(user.get("priv") or [])
+        if privilege not in privs:
+            privs.append(privilege)
+        user["priv"] = privs
+        return ctx.client.patch("/user", json={"id": user_id, **user})
 
     @mcp.tool()
     @mutating(ctx, "delete_user_privilege")
@@ -175,21 +188,27 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"remove privilege {privilege} from user {user_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/user/privilege/", params={"username": user_id, "priv": privilege})
-        
-        return result
+        user = ctx.client.get("/user", params={"id": user_id})
+        privs = list(user.get("priv") or [])
+        if privilege in privs:
+            privs.remove(privilege)
+        user["priv"] = privs
+        return ctx.client.patch("/user", json={"id": user_id, **user})
 
     # -- auth servers -------------------------------------------------------
 
     @mcp.tool()
     def list_auth_servers() -> list:
         """List all authentication servers."""
-        return ctx.client.get_all("/user/auth_server/")
+        return ctx.client.get_all("/user/auth_servers")
 
     @mcp.tool()
     def list_ldap_servers() -> list:
         """List all LDAP authentication servers."""
-        return ctx.client.get_all("/user/auth_server/ldap/")
+        return [
+            s for s in ctx.client.get_all("/user/auth_servers")
+            if s.get("type") == "ldap"
+        ]
 
     @mcp.tool()
     @mutating(ctx, "create_ldap_server")
@@ -206,7 +225,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 ``fields`` object argument.
         """
         payload = fields or {}
-        return ctx.client.post("/user/auth_server/ldap/", json=payload)
+        return ctx.client.post("/user/auth_server", json={"type": "ldap", **payload})
 
     @mcp.tool()
     @mutating(ctx, "delete_ldap_server")
@@ -219,14 +238,17 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"delete LDAP server {ldap_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/user/auth_server/ldap/", params={"name": ldap_id})
+        result = ctx.client.delete("/user/auth_server", params={"id": ldap_id})
         
         return result
 
     @mcp.tool()
     def list_radius_servers() -> list:
         """List all RADIUS authentication servers."""
-        return ctx.client.get_all("/user/auth_server/radius/")
+        return [
+            s for s in ctx.client.get_all("/user/auth_servers")
+            if s.get("type") == "radius"
+        ]
 
     @mcp.tool()
     @mutating(ctx, "create_radius_server")
@@ -241,7 +263,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 argument.
         """
         payload = fields or {}
-        return ctx.client.post("/user/auth_server/radius/", json=payload)
+        return ctx.client.post("/user/auth_server", json={"type": "radius", **payload})
 
     @mcp.tool()
     @mutating(ctx, "delete_radius_server")
@@ -254,6 +276,6 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"delete RADIUS server {radius_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/user/auth_server/radius/", params={"name": radius_id})
+        result = ctx.client.delete("/user/auth_server", params={"id": radius_id})
         
         return result

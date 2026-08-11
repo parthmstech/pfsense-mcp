@@ -30,8 +30,8 @@ def _validate_host(host: str) -> str:
 
 
 def _run_command(ctx: ToolContext, cmd: str) -> Any:
-    """Run a shell command on pfSense via the v1 command_prompt endpoint."""
-    data = ctx.client.post("/diagnostics/command_prompt/", json={"shell_cmd": cmd})
+    """Run a shell command on pfSense via the v2 command_prompt endpoint."""
+    data = ctx.client.post("/diagnostics/command_prompt", json={"command": cmd})
     if isinstance(data, dict) and "output" in data:
         return data["output"]
     return data
@@ -49,7 +49,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         if not 1 <= count <= 100:
             raise ValueError("count must be between 1 and 100")
-        return _run_command(ctx, f"ping -c {count} -W 2000 {_validate_host(host)}")
+        data = ctx.client.post(
+            "/diagnostics/ping", json={"host": _validate_host(host), "count": count}
+        )
+        if isinstance(data, dict) and "output" in data:
+            return data["output"]
+        return data
 
     @mcp.tool()
     @mutating(ctx, "traceroute")
@@ -62,6 +67,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         if not 1 <= max_hops <= 64:
             raise ValueError("max_hops must be between 1 and 64")
+        # v2 has no traceroute endpoint, so it runs via command_prompt.
         # command_prompt runs synchronously, so bound the runtime to fit the
         # client's read timeout: -n skips per-hop reverse-DNS lookups
         # (pfSense GUI default), -q 1 sends one probe per hop and -w 2 caps
@@ -79,6 +85,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         Args:
             host: Hostname to resolve.
         """
+        # v2 has no DNS lookup endpoint, so it runs via command_prompt.
         return _run_command(ctx, f"host {_validate_host(host)}")
 
     @mcp.tool()
@@ -89,10 +96,10 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         Args:
             mac: MAC address of the host to wake (e.g. 'aa:bb:cc:dd:ee:ff').
             interface: Interface the host is connected to (e.g. 'lan').
-                Required by the v1 contract.
         """
         return ctx.client.post(
-            "/services/wol/send/", json={"mac": mac, "interface": interface}
+            "/services/wake_on_lan/send",
+            json={"mac_addr": mac, "interface": interface},
         )
 
     @mcp.tool()

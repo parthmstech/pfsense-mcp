@@ -43,13 +43,12 @@ class Config:
 
         if api_key:
             stripped = api_key.strip()
-            # The key format is '<client_id_hex> <client_secret>' — the
-            # single space between the two parts is required, so only
-            # surrounding whitespace and embedded newlines are rejected.
-            if stripped != api_key or "\n" in api_key or "\r" in api_key:
+            # v2 API keys are a single opaque string (no spaces) — reject
+            # surrounding whitespace and any embedded whitespace/newlines.
+            if stripped != api_key or any(c.isspace() for c in api_key):
                 raise ValueError(
-                    "PFSENSE_API_KEY must be '<client_id_hex> <client_secret>' "
-                    "with no surrounding whitespace or newlines"
+                    "PFSENSE_API_KEY must be a single API key string "
+                    "with no whitespace"
                 )
             api_key = stripped
         if api_key and (username or password):

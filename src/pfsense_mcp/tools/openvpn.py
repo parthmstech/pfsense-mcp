@@ -15,7 +15,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_openvpn_servers() -> list:
         """List all OpenVPN server instances."""
-        return ctx.client.get_all("/services/openvpn/server/")
+        return ctx.client.get_all("/vpn/openvpn/servers")
 
     @mcp.tool()
     @mutating(ctx, "create_openvpn_server")
@@ -43,12 +43,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         body = {
             "mode": mode,
-            "protocol": protocol,
+            "protocol": protocol.upper(),
             "dev_mode": device_mode,
             "interface": interface,
             **(fields or {}),
         }
-        return ctx.client.post("/services/openvpn/server/", json=body)
+        return ctx.client.post("/vpn/openvpn/server", json=body)
 
     @mcp.tool()
     @mutating(ctx, "update_openvpn_server")
@@ -61,7 +61,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
 
         v1 targets the instance via a ``vpnid`` field in the request body.
         """
-        return ctx.client.put("/services/openvpn/server/", json={"vpnid": server_id, **(fields or {})})
+        return ctx.client.patch("/vpn/openvpn/server", json={"id": server_id, **(fields or {})})
 
     @mcp.tool()
     @mutating(ctx, "delete_openvpn_server")
@@ -76,14 +76,14 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"delete OpenVPN server {server_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/services/openvpn/server/", params={"vpnid": server_id})
+        result = ctx.client.delete("/vpn/openvpn/server", params={"id": server_id})
         
         return result
 
     @mcp.tool()
     def list_openvpn_clients() -> list:
         """List all OpenVPN client instances."""
-        return ctx.client.get_all("/services/openvpn/client/")
+        return ctx.client.get_all("/vpn/openvpn/clients")
 
     @mcp.tool()
     @mutating(ctx, "create_openvpn_client")
@@ -109,13 +109,13 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 keepalive_timeout, disable, ...
         """
         body = {
-            "protocol": protocol,
+            "protocol": protocol.upper(),
             "dev_mode": device_mode,
             "server_addr": server_addr,
-            "server_port": server_port,
+            "server_port": str(server_port),
             **(fields or {}),
         }
-        return ctx.client.post("/services/openvpn/client/", json=body)
+        return ctx.client.post("/vpn/openvpn/client", json=body)
 
     @mcp.tool()
     @mutating(ctx, "update_openvpn_client")
@@ -128,7 +128,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
 
         v1 targets the instance via a ``vpnid`` field in the request body.
         """
-        return ctx.client.put("/services/openvpn/client/", json={"vpnid": client_id, **(fields or {})})
+        return ctx.client.patch("/vpn/openvpn/client", json={"id": client_id, **(fields or {})})
 
     @mcp.tool()
     @mutating(ctx, "delete_openvpn_client")
@@ -143,14 +143,14 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"delete OpenVPN client {client_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/services/openvpn/client/", params={"vpnid": client_id})
+        result = ctx.client.delete("/vpn/openvpn/client", params={"id": client_id})
         
         return result
 
     @mcp.tool()
     def list_openvpn_csc() -> list:
         """List all OpenVPN client-specific overrides (CSC)."""
-        return ctx.client.get_all("/services/openvpn/csc/")
+        return ctx.client.get_all("/vpn/openvpn/csos")
 
     @mcp.tool()
     @mutating(ctx, "create_openvpn_csc")
@@ -166,7 +166,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
                 tunnel_network, ...
         """
         body = {"common_name": common_name, **(fields or {})}
-        return ctx.client.post("/services/openvpn/csc/", json=body)
+        return ctx.client.post("/vpn/openvpn/cso", json=body)
 
     @mcp.tool()
     @mutating(ctx, "update_openvpn_csc")
@@ -179,7 +179,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
 
         v1 targets the override via an ``id`` field in the request body.
         """
-        return ctx.client.put("/services/openvpn/csc/", json={"id": csc_id, **(fields or {})})
+        return ctx.client.patch("/vpn/openvpn/cso", json={"id": csc_id, **(fields or {})})
 
     @mcp.tool()
     @mutating(ctx, "delete_openvpn_csc")
@@ -194,11 +194,14 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"delete OpenVPN client-specific override {csc_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/services/openvpn/csc/", params={"id": csc_id})
+        result = ctx.client.delete("/vpn/openvpn/cso", params={"id": csc_id})
         
         return result
 
     @mcp.tool()
     def get_openvpn_status() -> dict:
         """Get the current OpenVPN status (connected clients, traffic)."""
-        return ctx.client.get("/status/openvpn/")
+        return {
+            "servers": ctx.client.get("/status/openvpn/servers"),
+            "clients": ctx.client.get("/status/openvpn/clients"),
+        }

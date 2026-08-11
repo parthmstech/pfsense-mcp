@@ -14,23 +14,23 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def get_system_info() -> dict:
         """Get detailed pfSense system information (platform, hardware, uptime, load)."""
-        return ctx.client.get("/status/system/")
+        return ctx.client.get("/status/system")
 
     @mcp.tool()
     def get_system_version() -> dict:
         """Get the pfSense version and product information."""
-        return ctx.client.get("/system/version/")
+        return ctx.client.get("/system/version")
 
     @mcp.tool()
     def get_system_uptime() -> dict:
         """Get pfSense system uptime."""
-        data = ctx.client.get("/status/system/")
+        data = ctx.client.get("/status/system")
         return {"uptime": data.get("uptime")}
 
     @mcp.tool()
     def get_system_hostname() -> dict:
         """Get the pfSense hostname."""
-        return ctx.client.get("/system/hostname/")
+        return ctx.client.get("/system/hostname")
 
     @mcp.tool()
     @mutating(ctx, "reboot_system")
@@ -38,8 +38,8 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Reboot the pfSense router. Requires confirm=True."""
         ctx.safety.require_confirm(confirm, "reboot pfSense")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.post("/system/reboot/")
-        
+        result = ctx.client.post("/diagnostics/reboot")
+
         return result
 
     # -- hostname ----------------------------------------------------------
@@ -52,7 +52,13 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         Args:
             hostname: New hostname portion (e.g. 'fw').
         """
-        return ctx.client.put("/system/hostname/", json={"hostname": hostname})
+        # The v2 PATCH contract requires both ``hostname`` and ``domain``,
+        # so fetch the current settings and keep the existing domain.
+        current = ctx.client.get("/system/hostname")
+        return ctx.client.patch(
+            "/system/hostname",
+            json={"hostname": hostname, "domain": current.get("domain", "")},
+        )
 
     # -- DNS ---------------------------------------------------------------
 
@@ -67,19 +73,14 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
 
         Args:
             servers: DNS server IPs to assign (overwrites existing values).
-            domain: Local domain. Passed through for compatibility, but the
-                v1 contract for PUT /system/dns/ only defines ``dnsserver``
-                (plus ``dnsallowoverride``/``dnslocalhost``), so the API
-                ignores this field.
-            search: Search domains. Passed through for compatibility; ignored
-                by the v1 API for the same reason as ``domain``.
+            domain: Local domain. Accepted for compatibility, but the v2
+                contract for PATCH /system/dns only defines ``dnsserver``
+                (plus ``dnsallowoverride``/``dnslocalhost``), so this field
+                is not sent.
+            search: Search domains. Accepted for compatibility; not sent for
+                the same reason as ``domain``.
         """
-        payload: dict = {"dnsserver": servers}
-        if domain is not None:
-            payload["domain"] = domain
-        if search is not None:
-            payload["search"] = search
-        return ctx.client.put("/system/dns/", json=payload)
+        return ctx.client.patch("/system/dns", json={"dnsserver": servers})
 
     @mcp.tool()
     @mutating(ctx, "add_dns_server")
@@ -89,7 +90,13 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         Args:
             server: DNS server IP to add.
         """
-        return ctx.client.post("/system/dns/server/", json={"dnsserver": [server]})
+        # v2 has no dns-server sub-endpoint: read the current list, append,
+        # and PATCH the full updated object.
+        data = ctx.client.get("/system/dns")
+        servers = list(data.get("dnsserver") or [])
+        if server not in servers:
+            servers.append(server)
+        return ctx.client.patch("/system/dns", json={"dnsserver": servers})
 
     @mcp.tool()
     @mutating(ctx, "delete_dns_server")
@@ -102,8 +109,14 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"remove DNS server {server}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/system/dns/server/", params={"dnsserver": server})
-        
+        # v2 has no dns-server sub-endpoint: read the current list, remove,
+        # and PATCH the full updated object.
+        data = ctx.client.get("/system/dns")
+        servers = list(data.get("dnsserver") or [])
+        if server in servers:
+            servers.remove(server)
+        result = ctx.client.patch("/system/dns", json={"dnsserver": servers})
+
         return result
 
     # -- tunables ----------------------------------------------------------
@@ -111,7 +124,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_tunables() -> list:
         """List all system tunables (sysctl overrides)."""
-        return ctx.client.get_all("/system/tunable/")
+        return ctx.client.get_all("/system/tunables")
 
     @mcp.tool()
     @mutating(ctx, "create_tunable")
@@ -126,7 +139,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         payload: dict = {"tunable": name, "value": value}
         if description is not None:
             payload["descr"] = description
-        return ctx.client.post("/system/tunable/", json=payload)
+        return ctx.client.post("/system/tunable", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "update_tunable")
@@ -141,7 +154,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         payload: dict = {"id": tunable_id, "value": value}
         if description is not None:
             payload["descr"] = description
-        return ctx.client.put("/system/tunable/", json=payload)
+        return ctx.client.patch("/system/tunable", json=payload)
 
     @mcp.tool()
     @mutating(ctx, "delete_tunable")
@@ -154,8 +167,8 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"delete tunable {tunable_id}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/system/tunable/", params={"id": tunable_id})
-        
+        result = ctx.client.delete("/system/tunable", params={"id": tunable_id})
+
         return result
 
     # -- packages ----------------------------------------------------------
@@ -163,7 +176,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_packages() -> list:
         """List installed pfSense packages."""
-        return ctx.client.get_all("/system/package/")
+        return ctx.client.get_all("/system/packages")
 
     @mcp.tool()
     @mutating(ctx, "install_package")
@@ -176,8 +189,8 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"install package {package}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.post("/system/package/", json={"name": package})
-        
+        result = ctx.client.post("/system/package", json={"name": package})
+
         return result
 
     @mcp.tool()
@@ -191,8 +204,9 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"remove package {package}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/system/package/", params={"name": package})
-        
+        # v2 targets the package by its ``id`` query param (the package name).
+        result = ctx.client.delete("/system/package", params={"id": package})
+
         return result
 
     # -- ARP table ---------------------------------------------------------
@@ -200,7 +214,7 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def list_arp_table() -> list:
         """List the system ARP table."""
-        return ctx.client.get_all("/system/arp/")
+        return ctx.client.get_all("/diagnostics/arp_table")
 
     @mcp.tool()
     @mutating(ctx, "delete_arp_entry")
@@ -213,8 +227,9 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """
         ctx.safety.require_confirm(confirm, f"delete ARP entry {ip}")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.delete("/system/arp/", params={"ip": ip})
-        
+        # v2 targets the entry by its ``id`` query param (the IP address).
+        result = ctx.client.delete("/diagnostics/arp_table/entry", params={"id": ip})
+
         return result
 
     # -- tables ------------------------------------------------------------
@@ -222,14 +237,14 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
     @mcp.tool()
     def get_system_table() -> list:
         """Get the system tables (e.g. sshlockout, virusprot)."""
-        return ctx.client.get_all("/system/table/")
+        return ctx.client.get_all("/diagnostics/tables")
 
     # -- API settings ------------------------------------------------------
 
     @mcp.tool()
     def get_api_settings() -> dict:
         """Get the pfSense REST API configuration."""
-        return ctx.client.get("/system/api/")
+        return ctx.client.get("/system/restapi/settings")
 
     @mcp.tool()
     @mutating(ctx, "update_api_settings")
@@ -237,52 +252,48 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Update the pfSense REST API configuration.
 
         Args:
-            fields: API settings to update. v1 contract fields: access_list,
-                allow_options, allowed_interfaces, authmode, custom_headers,
-                enable, enable_login_protection, hasync, hasync_hosts,
-                hasync_password, hasync_username, jwt_exp, keybytes, keyhash,
-                log_successful_auth, persist, readonly. Pass them as a single
-                ``fields`` object argument.
-            confirm: Must be True when disabling the API (``enable=false``)
-                or enabling read-only mode (``readonly=true``) — either
+            fields: API settings to update. v2 contract fields: enabled,
+                read_only, keep_backup, login_protection,
+                log_successful_auth, log_level, allow_pre_releases,
+                allow_development_packages, hateoas, expose_sensitive_fields,
+                override_sensitive_fields, allowed_interfaces,
+                represent_interfaces_as, auth_methods, jwt_exp, ha_sync,
+                ha_sync_validate_certs, ha_sync_hosts, ha_sync_username,
+                ha_sync_password. Pass them as a single ``fields`` object
+                argument.
+            confirm: Must be True when disabling the API (``enabled=false``)
+                or enabling read-only mode (``read_only=true``) — either
                 locks this MCP server out of the router.
 
-        WARNING: setting ``enable=false`` disables the REST API entirely
-        and ``readonly=true`` blocks all writes — both lock this server
+        WARNING: setting ``enabled=false`` disables the REST API entirely
+        and ``read_only=true`` blocks all writes — both lock this server
         out until someone intervenes via the web GUI or console.
         """
         payload = fields or {}
-        if payload.get("enable") is False or payload.get("readonly") is True:
+        if payload.get("enabled") is False or payload.get("read_only") is True:
             ctx.safety.require_confirm(
                 confirm,
                 "disable the REST API / enable read-only mode (locks this "
                 "server out of the router)",
             )
-        return ctx.client.put("/system/api/", json=payload)
+        return ctx.client.patch("/system/restapi/settings", json=payload)
 
     @mcp.tool()
     def get_api_errors() -> list:
         """Get the pfSense REST API error library."""
-        return ctx.client.get_all("/system/api/error/")
+        return ctx.client.get_all("/status/logs/packages/restapi")
 
     @mcp.tool()
     def get_api_version() -> dict:
         """Get the pfSense REST API version."""
-        return ctx.client.get("/system/api/version/")
-
-    # -- upgrades ----------------------------------------------------------
-
-    @mcp.tool()
-    def get_upgrade_status() -> dict:
-        """Check for pfSense system version upgrades."""
-        return ctx.client.get("/system/version/upgrade/")
+        return ctx.client.get("/system/restapi/version")
 
     # -- email notifications ------------------------------------------------
 
     @mcp.tool()
     def get_email_notifications() -> dict:
         """Get the email notification settings."""
-        return ctx.client.get("/system/notifications/email/")
+        return ctx.client.get("/system/notifications/email_settings")
 
     @mcp.tool()
     @mutating(ctx, "update_email_notifications")
@@ -290,21 +301,27 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Update the email notification settings.
 
         Args:
-            fields: Settings to update. The v1 contract requires ipaddress,
-                port, fromaddress, notifyemailaddress and
-                authentication_mechanism ('PLAIN' or 'LOGIN'); optional
-                fields: disabled, password, ssl, sslvalidate, timeout,
-                username. Pass them as a single ``fields`` object argument.
+            fields: Settings to update. The v2 contract requires username
+                and password; optional fields: disable, ipaddress, port,
+                timeout, ssl, sslvalidate, fromaddress, notifyemailaddress,
+                authentication_mechanism ('PLAIN' or 'LOGIN'). Pass them as
+                a single ``fields`` object argument.
         """
+        # The v2 PATCH contract requires ``username`` and ``password``, so
+        # merge the provided fields over the current settings.
         payload = fields or {}
-        return ctx.client.put("/system/notifications/email/", json=payload)
+        current = ctx.client.get("/system/notifications/email_settings")
+        return ctx.client.patch(
+            "/system/notifications/email_settings",
+            json={**current, **payload},
+        )
 
     # -- console -----------------------------------------------------------
 
     @mcp.tool()
     def get_console_settings() -> dict:
         """Get the console settings."""
-        return ctx.client.get("/system/console/")
+        return ctx.client.get("/system/console")
 
     @mcp.tool()
     @mutating(ctx, "update_console_settings")
@@ -312,12 +329,12 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Update the console settings.
 
         Args:
-            fields: Settings to update. The v1 contract defines
-                ``disableconsolemenu`` (boolean). Pass them as a single
+            fields: Settings to update. The v2 contract defines
+                ``passwd_protect_console`` (boolean). Pass them as a single
                 ``fields`` object argument.
         """
         payload = fields or {}
-        return ctx.client.put("/system/console/", json=payload)
+        return ctx.client.patch("/system/console", json=payload)
 
     # -- halt --------------------------------------------------------------
 
@@ -327,6 +344,6 @@ def register(mcp: MCPServer, ctx: ToolContext) -> None:
         """Shut down the pfSense router. Requires confirm=True."""
         ctx.safety.require_confirm(confirm, "halt pfSense")
         backup = ctx.safety.backup_config(ctx.client)
-        result = ctx.client.post("/system/halt/")
-        
+        result = ctx.client.post("/diagnostics/halt_system")
+
         return result
